@@ -13,6 +13,10 @@ pub mod windows_probe;
 pub mod windows_dxgi;
 #[cfg(target_os = "windows")]
 pub mod windows_wgc;
+#[cfg(target_os = "windows")]
+pub mod windows_vp;
+#[cfg(all(test, target_os = "windows", feature = "encoders"))]
+mod windows_bench;
 
 // Native Wayland screencast (portal + PipeWire + DMA-BUF). This is the
 // replacement for xcap on KWin 6, which only offers DMA-BUF buffers.
@@ -27,6 +31,9 @@ pub mod restore_token;
 pub enum PixelFormat {
     Rgba,
     Bgra,
+    /// Already fitted to the encoder's size and converted (BT.709 limited): a
+    /// Y plane followed by the interleaved UV plane, both `width` bytes a row.
+    Nv12,
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +53,7 @@ pub struct Frame {
 /// DMA-BUF. The VA-API encoder imports it and scales and converts it on the
 /// GPU, so no pixel crosses the CPU (before: the CPU read every frame out of
 /// GPU memory, scaled it and converted it to NV12, then uploaded it again).
+#[cfg(not(windows))]
 #[derive(Debug)]
 pub struct GpuFrame {
     #[cfg(unix)]
@@ -59,6 +67,34 @@ pub struct GpuFrame {
     pub drm_format: u32,
     pub width: u32,
     pub height: u32,
+}
+
+/// Windows: a Direct3D 11 BGRA texture on the capture device, holding the
+/// newest Windows.Graphics.Capture frame (a copy out of the capture pool, so
+/// the pool can keep recycling). The QSV encoder's video processor scales and
+/// converts it to NV12 on the same device (`encoder/zerocopy_win.rs`).
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct GpuFrame {
+    pub device: ::windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    pub context: ::windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+    pub texture: ::windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    /// The picture's size inside the texture (top-left corner).
+    pub width: u32,
+    pub height: u32,
+}
+
+static CAPTURE_VENDOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The PCI vendor id of the GPU the encoder runs on (0 = unknown). The Windows
+/// capture creates its Direct3D device on that adapter so the picture never
+/// crosses GPUs on its way to the encoder.
+pub fn encoder_vendor() -> u32 {
+    CAPTURE_VENDOR.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_encoder_vendor(vendor: u32) {
+    CAPTURE_VENDOR.store(vendor, std::sync::atomic::Ordering::Relaxed);
 }
 
 static GPU_FRAMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

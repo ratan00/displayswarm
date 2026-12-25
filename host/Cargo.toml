@@ -35,11 +35,10 @@ num_cpus = "1"
 xcap = "0.9.8"
 
 # Hardware/software H.264 encoding through the system ffmpeg (VAAPI/NVENC/QSV/AMF/...),
-# x264, and SIMD RGB->YUV conversion for the CPU paths. Optional (feature `encoders`,
+# x264 (direct on Linux, ffmpeg's libx264 on Windows), and SIMD RGB->YUV conversion for the CPU paths. Optional (feature `encoders`,
 # on by default) so `cargo check --target x86_64-pc-windows-msvc --no-default-features`
 # works without the native ffmpeg/x264 libraries.
 ffmpeg-next = { version = "9", default-features = false, features = ["codec", "format", "filter"], optional = true }
-x264-sys = { version = "0.2", optional = true }
 yuvutils-rs = { version = "0.8", optional = true }
 
 zbus = "5"
@@ -70,6 +69,10 @@ default = ["encoders"]
 # platforms where the native libraries are not installed.
 encoders = ["dep:ffmpeg-next", "dep:x264-sys", "dep:yuvutils-rs"]
 
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+# Software H.264 fallback. Windows has no pkg-config x264; it uses ffmpeg's libx264 instead.
+x264-sys = { version = "0.2", optional = true }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # Native Wayland screen capture, using lamco-pipewire.
 lamco-pipewire = { path = "../lamco-pipewire", features = ["audio"] }
@@ -93,6 +96,10 @@ windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Display",
+    "Win32_Devices_Usb",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_Security",
     "Win32_System_Registry",
     "Win32_System_Pipes",
     "Win32_Graphics_Dxgi",
@@ -111,14 +118,9 @@ windows = { version = "0.58", features = [
     "Win32_System_Memory",
     "Win32_System_LibraryLoader",
     "Win32_System_Com",
-    "Win32_System_Com_StructuredStorage",
-    "Win32_System_Variant",
     "Win32_Media_Audio",
     "Win32_Media_KernelStreaming",
-    "Win32_Media_Multimedia",
-    "Win32_Devices_FunctionDiscovery",
     "Win32_UI_Shell",
-    "Win32_UI_Shell_PropertiesSystem",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_System_SystemInformation",

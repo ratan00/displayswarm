@@ -19,7 +19,7 @@
 //! * Control pipe `\\.\pipe\MTTVirtualDisplayPipe`: message mode, one UTF-16LE
 //!   command per connection, the driver answers (UTF-8, or log lines) and
 //!   disconnects. `SETDISPLAYCOUNT n` rewrites `<count>` and re-initialises the
-//!   adapter; `PING` answers `PONG`. `RELOAD_DRIVER` is **never sent**: it
+//!   adapter; `PING` is documented to answer `PONG` (the 25.7.23 package did not answer it). `RELOAD_DRIVER` is **never sent**: it
 //!   crashes the driver (upstream issue #351). `SETDISPLAYCOUNT` runs the same
 //!   reload function, so it may restart the driver host too; the other
 //!   project's control app treats it as a 2-8 s operation and spaces
@@ -47,7 +47,7 @@ use super::virtual_monitor::{
 };
 use super::{DisplayError, OutputRegion};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -60,13 +60,20 @@ pub const SETTINGS_FILE: &str = "vdd_settings.xml";
 /// The user's own settings, kept next to the file while DisplaySwarm has changed it.
 pub const BACKUP_SUFFIX: &str = ".displayswarm-backup";
 
-/// Driver builds DisplaySwarm was written against, by the `DriverDate` Windows
-/// records at install. Source-reviewed, **not tested on a machine**: release
-/// 25.7.23 and the signed package the project's control app ships (INF
-/// `DriverVer = 08/14/2025,22.50.22.79`). `DISPLAYSWARM_VDD_ANY_VERSION=1` skips
-/// the check.
-pub const SUPPORTED_FROM: (u16, u8, u8) = (2025, 7, 1);
-pub const SUPPORTED_UNTIL: (u16, u8, u8) = (2025, 12, 31);
+/// The oldest driver build DisplaySwarm supports, by the `DriverDate` Windows
+/// records at install. The winget / GitHub release 25.7.23 package carries INF
+/// `DriverVer = 12/24/2024,11.30.4.434` (checked on a machine with it
+/// installed), so the release number and the INF date do not line up: the
+/// minimum is that INF date. There is no upper bound: the driver's settings
+/// file and `SETDISPLAYCOUNT` pipe command are its stable interface, and every
+/// call is checked (pipe present, monitor appears), so a newer driver that
+/// changes them fails with a specific message instead of being refused up
+/// front. Builds after [`TESTED_UP_TO`] are accepted with a log warning.
+/// (`PING` got no answer from the 25.7.23 package, so it is not used as a
+/// liveness probe.) `DISPLAYSWARM_VDD_ANY_VERSION=1` skips the check.
+pub const SUPPORTED_FROM: (u16, u8, u8) = (2024, 12, 24);
+/// The newest build date whose source was reviewed against this module.
+pub const TESTED_UP_TO: (u16, u8, u8) = (2025, 12, 31);
 pub const ANY_VERSION_ENV: &str = "DISPLAYSWARM_VDD_ANY_VERSION";
 
 /// Spacing between reload-triggering commands (driver stability).
@@ -74,8 +81,8 @@ pub const RELOAD_COOLDOWN: Duration = Duration::from_secs(3);
 /// How long a new monitor may take to show up after a reload.
 pub const APPEAR_TIMEOUT: Duration = Duration::from_secs(15);
 /// After this long present but detached, the monitor is attached by hand.
-pub const ATTACH_AFTER: Duration = Duration::from_secs(3);
-const POLL: Duration = Duration::from_millis(250);
+pub const ATTACH_AFTER: Duration = Duration::from_millis(1500);
+const POLL: Duration = Duration::from_millis(100);
 
 // ---------------------------------------------------------------------------
 // Settings file (pure string editing, comment-aware)
@@ -272,15 +279,24 @@ pub fn check_driver(driver: Option<&DriverInfo>, allow_any_version: bool) -> Ava
     if allow_any_version {
         return Availability::Yes;
     }
-    let range = format!("{} to {}", ymd(SUPPORTED_FROM), ymd(SUPPORTED_UNTIL));
     match parse_driver_date(&d.date) {
-        Some(date) if date >= SUPPORTED_FROM && date <= SUPPORTED_UNTIL => Availability::Yes,
-        Some(date) => Availability::No(format!(
-            "Virtual Display Driver {} (built {}) is {} than the builds DisplaySwarm supports ({range}). Install release 25.7.23, or set {ANY_VERSION_ENV}=1 to try this one anyway.",
+        Some(date) if date < SUPPORTED_FROM => Availability::No(format!(
+            "Virtual Display Driver {} (built {}) is older than DisplaySwarm supports (built {} or later). Update it: winget upgrade --id=VirtualDrivers.Virtual-Display-Driver, or install release 25.7.23 or newer from https://github.com/VirtualDrivers/Virtual-Display-Driver/releases. Or set {ANY_VERSION_ENV}=1 to try this one anyway.",
             d.version,
             ymd(date),
-            if date < SUPPORTED_FROM { "older" } else { "newer" }
+            ymd(SUPPORTED_FROM)
         )),
+        Some(date) => {
+            if date > TESTED_UP_TO {
+                log::warn!(
+                    "Virtual Display Driver {} (built {}) is newer than the builds DisplaySwarm was checked against (up to {}); trying it anyway",
+                    d.version,
+                    ymd(date),
+                    ymd(TESTED_UP_TO)
+                );
+            }
+            Availability::Yes
+        }
         None => Availability::No(format!(
             "The Virtual Display Driver's build date ({:?}) could not be read, so DisplaySwarm cannot tell whether it supports it. Set {ANY_VERSION_ENV}=1 to try anyway.",
             d.date
@@ -314,6 +330,11 @@ impl DisplayTarget {
             _ => None,
         }
     }
+}
+
+/// Active VDD monitors in `all`.
+pub fn idle_active_count(all: &[DisplayTarget]) -> usize {
+    all.iter().filter(|t| t.vdd && t.active).count()
 }
 
 /// The VDD targets in connector order. UNVERIFIED: that target ids follow the
@@ -516,6 +537,14 @@ impl<S: VddSystem> Clone for VddProvider<S> {
     }
 }
 
+fn cancelled(cancel: &AtomicBool) -> bool {
+    cancel.load(Ordering::SeqCst)
+}
+
+fn cancelled_err() -> DisplayError {
+    io_err("add a virtual monitor", "the phone left before the monitor was ready")
+}
+
 fn io_err(context: &str, detail: impl std::fmt::Display) -> DisplayError {
     DisplayError::Io { context: context.into(), detail: detail.to_string() }
 }
@@ -561,6 +590,29 @@ impl<S: VddSystem> VddProvider<S> {
         if let Err(e) = self.put_back(&mut st, &original) {
             log::warn!("Could not restore the Virtual Display Driver settings: {}", e.summary());
         }
+    }
+
+    /// Startup, once: Virtual Display Driver monitors that are on the desktop
+    /// while no phone uses them (the driver keeps its default monitor after
+    /// install) are logged, since they cost GPU time and make the PC feel slow.
+    /// DisplaySwarm leaves the user's own settings alone. Returns whether the
+    /// hint was logged.
+    pub fn hint_idle_monitors(&self) -> bool {
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.original.is_some() {
+            return false; // a phone holds monitors: not idle
+        }
+        let active = idle_active_count(&self.inner.sys.targets());
+        if active == 0 {
+            return false;
+        }
+        log::info!(
+            "{active} Virtual Display Driver monitor(s) are on the desktop although no phone uses them. \
+             DisplaySwarm leaves your driver settings alone; if the PC feels slow, disable them with \
+             Win+P or set <count> in {} to 1 and detach the monitor in Display settings.",
+            self.settings_path().display()
+        );
+        true
     }
 
     /// Writes the user's file back, sets its count, and writes it once more:
@@ -623,12 +675,38 @@ impl<S: VddSystem> VddProvider<S> {
         }
     }
 
-    fn add_monitor(&self, mode: Mode) -> Result<VddMonitor<S>, DisplayError> {
+    /// While the driver restarts for a reload it reports a problem code for a
+    /// few seconds (43, like a crash). A phone that connects then (often right
+    /// after startup, while [`recover`](Self::recover) reloads) must not be
+    /// told the driver is broken: wait for the reload to finish. Returns
+    /// whether there was a recent reload to wait for.
+    fn wait_for_reload(&self) -> bool {
         let sys = &self.inner.sys;
+        // Taking the lock waits out a reload in progress (it holds the lock).
+        let last = self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).last_reload;
+        let Some(last) = last else { return false };
+        let deadline = last + RELOAD_COOLDOWN + APPEAR_TIMEOUT;
+        while sys.now() < deadline {
+            if sys.driver().is_some_and(|d| d.running) {
+                break;
+            }
+            sys.sleep(POLL);
+        }
+        true
+    }
+
+    fn add_monitor(&self, mode: Mode, cancel: &AtomicBool) -> Result<VddMonitor<S>, DisplayError> {
+        let sys = &self.inner.sys;
+        let started = sys.now();
         if let Some(why) = self.availability().reason() {
             return Err(DisplayError::Unsupported { what: why.to_string() });
         }
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        // The phone left while this waited for the lock (another add or a
+        // release holds it for seconds): change nothing.
+        if cancelled(cancel) {
+            return Err(cancelled_err());
+        }
         let path = self.settings_path();
         // First monitor: remember the user's file (on disk too, for a crash).
         if st.original.is_none() {
@@ -659,9 +737,15 @@ impl<S: VddSystem> VddProvider<S> {
                 st.loaded = Some(settings);
             }
         }
-        let result = result.and_then(|()| self.wait_for(&before, connector, mode, needs_reload));
+        let reloaded_after = sys.now().saturating_duration_since(started);
+        let result = result.and_then(|()| self.wait_for(&before, connector, mode, needs_reload, cancel));
         match result {
             Ok(target) => {
+                log::debug!(
+                    "VDD add timing: driver reloaded after {} ms, monitor on the desktop after {} ms",
+                    reloaded_after.as_millis(),
+                    sys.now().saturating_duration_since(started).as_millis()
+                );
                 st.targets.retain(|(i, _)| *i != id);
                 st.targets.push((id, target.target_id));
                 if needs_reload {
@@ -721,11 +805,15 @@ impl<S: VddSystem> VddProvider<S> {
         connector: u32,
         mode: Mode,
         reloaded: bool,
+        cancel: &AtomicBool,
     ) -> Result<DisplayTarget, DisplayError> {
         let sys = &self.inner.sys;
         let start = sys.now();
         let mut attach_tried = false;
         loop {
+            if cancelled(cancel) {
+                return Err(cancelled_err());
+            }
             let after = sys.targets();
             // A reused slot is not new: find it by position.
             let added = if reloaded { find_added(before, &after, connector) } else { None };
@@ -853,7 +941,10 @@ impl<S: VddSystem> VirtualMonitorProvider for VddProvider<S> {
 
     fn availability(&self) -> Availability {
         let sys = &self.inner.sys;
-        let driver = sys.driver();
+        let mut driver = sys.driver();
+        if driver.as_ref().is_some_and(|d| !d.running) && self.wait_for_reload() {
+            driver = sys.driver();
+        }
         let verdict = check_driver(driver.as_ref(), self.inner.allow_any_version);
         if !verdict.is_yes() {
             return verdict;
@@ -882,7 +973,11 @@ impl<S: VddSystem> VirtualMonitorProvider for VddProvider<S> {
     }
 
     fn add(&self, mode: Mode) -> Result<Box<dyn VirtualMonitor>, DisplayError> {
-        Ok(Box::new(self.add_monitor(mode)?))
+        Ok(Box::new(self.add_monitor(mode, &AtomicBool::new(false))?))
+    }
+
+    fn add_cancellable(&self, mode: Mode, cancel: &AtomicBool) -> Result<Box<dyn VirtualMonitor>, DisplayError> {
+        Ok(Box::new(self.add_monitor(mode, cancel)?))
     }
 }
 
@@ -971,6 +1066,8 @@ pub mod fake {
         pub reload_breaks: bool,
         pub restarts: u32,
         pub elapsed: Duration,
+        /// The stopped driver runs again from this point in time.
+        pub driver_back_at: Option<Duration>,
     }
 
     pub const DIR: &str = "C:/VirtualDisplayDriver";
@@ -1006,6 +1103,7 @@ pub mod fake {
                     reload_breaks: false,
                     restarts: 0,
                     elapsed: Duration::ZERO,
+                    driver_back_at: None,
                 }),
                 base: Instant::now(),
             };
@@ -1058,7 +1156,14 @@ pub mod fake {
 
     impl VddSystem for FakeVdd {
         fn driver(&self) -> Option<DriverInfo> {
-            self.lock().driver.clone()
+            let mut s = self.lock();
+            if s.driver_back_at.is_some_and(|t| s.elapsed >= t) {
+                if let Some(d) = s.driver.as_mut() {
+                    d.running = true;
+                    d.problem = 0;
+                }
+            }
+            s.driver.clone()
         }
         fn settings_dir(&self) -> PathBuf {
             PathBuf::from(DIR)
@@ -1236,7 +1341,7 @@ mod tests {
     }
 
     #[test]
-    fn driver_versions_are_pinned_by_build_date() {
+    fn driver_versions_have_a_minimum_build_date() {
         let d = |date: &str| DriverInfo {
             instance_id: "x".into(),
             version: "22.50.22.79".into(),
@@ -1248,10 +1353,13 @@ mod tests {
         assert_eq!(parse_driver_date("08/14/2025"), Some((2025, 8, 14)));
         assert_eq!(parse_driver_date("2025-08-14"), None);
         assert!(check_driver(Some(&d("8-14-2025")), false).is_yes());
-        let old = check_driver(Some(&d("12-24-2024")), false);
+        let old = check_driver(Some(&d("6-1-2024")), false);
         assert!(old.reason().unwrap().contains("older") && old.reason().unwrap().contains("25.7.23"), "{old:?}");
-        assert!(check_driver(Some(&d("3-1-2026")), false).reason().unwrap().contains("newer"));
-        assert!(check_driver(Some(&d("3-1-2026")), true).is_yes(), "the override skips the pin");
+        assert!(check_driver(Some(&d("12-24-2024")), false).is_yes(), "the minimum itself is supported");
+        assert!(check_driver(Some(&d("12-23-2024")), false).reason().unwrap().contains("older"));
+        assert!(check_driver(Some(&d("3-1-2026")), false).is_yes(), "newer drivers are not refused");
+        assert!(check_driver(Some(&d("10-1-2026")), false).is_yes());
+        assert!(check_driver(Some(&d("6-1-2024")), true).is_yes(), "the override skips the check");
         assert!(check_driver(Some(&d("garbage")), false).reason().unwrap().contains(ANY_VERSION_ENV));
         let stopped = DriverInfo { running: false, problem: 22, ..d("8-14-2025") };
         assert!(check_driver(Some(&stopped), true).reason().unwrap().contains("problem code 22"));
@@ -1323,6 +1431,45 @@ mod tests {
         assert!(!fake.has_backup());
         assert_eq!(fake.lock().commands.last().unwrap(), "SETDISPLAYCOUNT 1");
         assert_eq!(fake.lock().vdd_ids.len(), 1);
+    }
+
+    #[test]
+    fn an_add_cancelled_before_it_starts_changes_nothing() {
+        let p = provider(FakeVdd::new(XML));
+        let cancel = AtomicBool::new(true);
+        let e = p.add_cancellable(PHONE, &cancel).err().expect("cancelled");
+        assert!(e.summary().contains("left"), "{}", e.summary());
+        let fake = sys(&p);
+        assert_eq!(fake.settings(), XML);
+        assert!(!fake.has_backup());
+        assert!(fake.lock().commands.is_empty());
+    }
+
+    #[test]
+    fn a_monitor_that_arrives_after_its_phone_left_is_removed_again() {
+        // The session dropped the receiver, so the finished add is dropped at once.
+        let p = provider(FakeVdd::new(XML));
+        let m = p.add_cancellable(PHONE, &AtomicBool::new(false)).unwrap();
+        assert!(sys(&p).has_backup());
+        drop(m);
+        let fake = sys(&p);
+        assert_eq!(fake.settings(), XML);
+        assert!(!fake.has_backup());
+        assert_eq!(fake.lock().vdd_ids.len(), 1, "back to the driver's own monitor");
+    }
+
+    #[test]
+    fn idle_driver_monitors_are_hinted_only_when_no_phone_uses_them() {
+        let p = provider(FakeVdd::new(XML));
+        assert!(p.hint_idle_monitors(), "the driver's default monitor is on the desktop");
+        let m = p.add(PHONE).unwrap();
+        assert!(!p.hint_idle_monitors(), "a phone is using the driver");
+        drop(m);
+        let fake = FakeVdd::new(XML);
+        let ids = fake.lock().vdd_ids.clone();
+        fake.lock().detached.extend(ids);
+        assert!(!provider(fake).hint_idle_monitors(), "nothing active, nothing to say");
+        assert_eq!(idle_active_count(&[]), 0);
     }
 
     #[test]
@@ -1452,5 +1599,25 @@ mod tests {
         // Nothing to do the second time.
         p.recover();
         assert_eq!(sys(&p).lock().commands.len(), 1);
+    }
+
+    #[test]
+    fn a_driver_restarting_for_a_reload_is_waited_for() {
+        let p = provider(FakeVdd::new(XML));
+        p.inner.state.lock().unwrap().last_reload = Some(sys(&p).now());
+        {
+            let mut s = sys(&p).lock();
+            let d = s.driver.as_mut().unwrap();
+            d.running = false;
+            d.problem = 43;
+            s.driver_back_at = Some(Duration::from_secs(4));
+        }
+        assert!(p.availability().is_yes(), "{:?}", p.availability().reason());
+
+        // No reload going on: a stopped driver is reported at once.
+        let p = provider(FakeVdd::new(XML));
+        sys(&p).lock().driver.as_mut().unwrap().running = false;
+        assert!(p.availability().reason().is_some());
+        assert_eq!(sys(&p).lock().elapsed, Duration::ZERO);
     }
 }

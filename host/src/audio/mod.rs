@@ -8,18 +8,25 @@
 //!
 //! Dropping either service removes its virtual device.
 //!
-//! On Windows the same Opus path runs on WASAPI instead ([`windows`]): a
-//! loopback capture of the PC's playback, and the phone's mic played into a
-//! virtual cable. Other platforms build only the device-independent [`sync`]
-//! hub and a stub [`audio_services`] that offers no service.
+//! Windows has [`win_service::AudioOutService`] only: a WASAPI loopback of the
+//! default output ([`loopback`]), Opus-encoded the same way. There is no
+//! virtual microphone (it would need a driver) and the laptop's speakers
+//! cannot be delayed, so the host does not offer `FEATURE_MIC` there.
+//!
+//! PipeWire is a Linux-only dependency. Other platforms build only the
+//! device-independent [`sync`] hub and a stub [`audio_services`] that offers
+//! no service.
 
-pub mod cable;
 pub mod sync;
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod codec;
-#[cfg(windows)]
-pub mod windows;
+#[cfg(any(target_os = "windows", test))]
+pub mod pcm;
+#[cfg(target_os = "windows")]
+pub mod loopback;
+#[cfg(target_os = "windows")]
+pub mod win_service;
 #[cfg(target_os = "linux")]
 pub mod delay;
 #[cfg(target_os = "linux")]
@@ -30,11 +37,11 @@ pub mod sink;
 #[cfg(target_os = "linux")]
 pub use service::{audio_services, AudioOutService, MicService};
 
-#[cfg(windows)]
-pub use self::windows::audio_services;
+#[cfg(target_os = "windows")]
+pub use win_service::{audio_services, AudioOutService};
 
-/// No audio services on this platform: the session simply has no audio channel.
-#[cfg(not(any(target_os = "linux", windows)))]
+/// No audio services on other platforms: the session simply has no audio channel.
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub fn audio_services(_ctx: &crate::services::ServiceCtx) -> Vec<Box<dyn crate::services::SessionService>> {
     Vec::new()
 }

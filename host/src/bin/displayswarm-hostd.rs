@@ -6,7 +6,9 @@
 //!
 //! Options: `--socket PATH`, `--no-tray`, `--no-server` (do not start the
 //! server until asked), `--pair-qr` (print a pairing code from the daemon that is
-//! already running, for a PC without a screen to click on), `--help`.
+//! already running, for a PC without a screen to click on),
+//! `--install-usb-driver` / `--uninstall-usb-driver` (Windows: the WinUSB driver
+//! for the phone's accessory mode, elevated), `--help`.
 
 // A background program on Windows: no console window (it logs to a file there,
 // see `logging::init`). Run from a terminal it re-attaches to that console.
@@ -50,6 +52,9 @@ fn main() {
     let mut pair_qr = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
+        if let Some(code) = displayswarm_host::transport::usb_driver::handle_flag(&a) {
+            std::process::exit(code);
+        }
         match a.as_str() {
             "--socket" => match args.next() {
                 Some(p) => socket = p.into(),
@@ -59,7 +64,7 @@ fn main() {
             "--no-server" => start_server = Some(false),
             "--pair-qr" => pair_qr = true,
             "-h" | "--help" => {
-                return println!("usage: displayswarm-hostd [--socket PATH] [--no-tray] [--no-server] [--pair-qr]");
+                return println!("usage: displayswarm-hostd [--socket PATH] [--no-tray] [--no-server] [--pair-qr] [--install-usb-driver | --uninstall-usb-driver]");
             }
             other => return eprintln!("unknown argument {other:?} (try --help)"),
         }

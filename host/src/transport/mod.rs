@@ -6,6 +6,9 @@ pub mod mdns;
 pub mod pairing;
 pub mod spake2;
 pub mod tls;
+pub mod usb_driver;
+#[cfg(windows)]
+mod winusb_control;
 
 use std::io;
 use std::path::PathBuf;
