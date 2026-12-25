@@ -145,10 +145,10 @@ class SettingsActivity : AppCompatActivity() {
         column.addView(updateStatus)
         var releasePage = UpdateChecker.RELEASES_PAGE
         val updateButton = themedButton("Check for updates") {}
-        fun checkForUpdates() {
+        fun checkForUpdates(force: Boolean) {
             updateStatus.text = "Version $current, checking for updates\u2026"
             Thread {
-                val latest = UpdateChecker.fetchLatest()
+                val latest = UpdateChecker.latest(applicationContext, force)
                 runOnUiThread {
                     updateStatus.text = when {
                         latest == null -> "Version $current. Could not check for updates."
@@ -165,10 +165,10 @@ class SettingsActivity : AppCompatActivity() {
         updateButton.setOnClickListener {
             if (updateButton.text.startsWith("Download")) {
                 startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(releasePage)))
-            } else checkForUpdates()
+            } else checkForUpdates(force = true)
         }
         column.addView(updateButton)
-        checkForUpdates()
+        checkForUpdates(force = false)
     }
 
     /** A button in the app palette: surface-variant fill, light text. */

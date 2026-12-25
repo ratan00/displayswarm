@@ -13,6 +13,7 @@ import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Log
+import androidx.annotation.RequiresApi
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
@@ -75,6 +76,7 @@ class FileTransfer(context: Context) : PhoneService {
     }
 
     /** Android 10+: a pending Downloads entry, published when complete (no permission needed). */
+    @RequiresApi(29)
     private fun mediaStoreSink(name: String, mime: String): FileTransferCore.Sink? {
         val resolver = app.contentResolver
         val values = ContentValues().apply {
