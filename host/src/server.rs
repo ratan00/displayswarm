@@ -1757,15 +1757,19 @@ impl Drop for ActiveGuard {
 struct FrameSlot {
     frame: Mutex<Option<Frame>>,
     ready: Condvar,
+    /// Frames a newer one replaced before the encoder took them.
+    replaced: AtomicU64,
 }
 
 impl FrameSlot {
     fn new() -> Self {
-        Self { frame: Mutex::new(None), ready: Condvar::new() }
+        Self { frame: Mutex::new(None), ready: Condvar::new(), replaced: AtomicU64::new(0) }
     }
 
     fn put(&self, frame: Frame) {
-        *self.frame.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
+        if self.frame.lock().unwrap_or_else(|e| e.into_inner()).replace(frame).is_some() {
+            self.replaced.fetch_add(1, Ordering::Relaxed);
+        }
         self.ready.notify_one();
     }
 
@@ -1867,9 +1871,12 @@ fn capture_loop(
 
 /// Encode stage: newest frame in, whole encoded frame out.
 ///
-/// If the sender is behind and the bounded channel is full, the *entire*
-/// encoded frame is dropped and a keyframe forced, because later P-frames would
-/// reference the one the phone never got. Partial frames are never sent.
+/// While the sender is behind (the bounded channel is full) nothing is encoded:
+/// the slot keeps only the newest frame, so a slow link lowers the frame rate.
+/// Encoding anyway and dropping the result would break the reference chain and
+/// need a keyframe, the largest frame there is, on the link that is already too
+/// slow. Frames passed over this way count as dropped, which is what tells the
+/// adaptive bitrate to back off.
 fn encoder_loop(
     mut encoder: Box<dyn VideoEncoder>,
     slot: Arc<FrameSlot>,
@@ -1877,7 +1884,22 @@ fn encoder_loop(
     shared: Arc<SessionShared>,
     run: Arc<AtomicBool>,
 ) {
+    // `slot.replaced` when the wait for the sender began.
+    let mut waiting_since: Option<u64> = None;
     while shared.is_active() && run.load(Ordering::Relaxed) {
+        // This thread is the only producer, so room seen here is still there below.
+        if tx.capacity() == 0 {
+            if tx.is_closed() {
+                break;
+            }
+            waiting_since.get_or_insert_with(|| slot.replaced.load(Ordering::Relaxed));
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+        if let Some(before) = waiting_since.take() {
+            let passed_over = slot.replaced.load(Ordering::Relaxed) - before;
+            shared.dropped_frames.fetch_add(passed_over, Ordering::Relaxed);
+        }
         let Some(frame) = slot.take(Duration::from_millis(100)) else {
             continue;
         };
@@ -1917,6 +1939,7 @@ fn encoder_loop(
         match tx.try_send(EncodedFrame { timestamp_us: frame.timestamp_us, packets }) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
+                // Not reachable while this is the only producer; recover if that changes.
                 shared.dropped_frames.fetch_add(1, Ordering::Relaxed);
                 shared.keyframe.store(true, Ordering::Release);
                 log::debug!("Sender behind: dropped one encoded frame, forcing a keyframe");
@@ -4221,6 +4244,42 @@ mod tests {
             FAKE_ENCODER_KBPS.store(kbps, Ordering::SeqCst);
         }
         fn backend_name(&self) -> String { "fake".into() }
+    }
+
+    /// A sender that is behind lowers the frame rate: nothing is encoded for a
+    /// full queue, no keyframe is forced, and the newest frame goes out next.
+    #[test]
+    fn test_encoder_waits_for_a_slow_sender_instead_of_forcing_keyframes() {
+        let slot = Arc::new(FrameSlot::new());
+        let shared = Arc::new(SessionShared::new());
+        shared.keyframe.store(false, Ordering::SeqCst);
+        let run = Arc::new(AtomicBool::new(true));
+        let (tx, mut rx) = mpsc::channel::<EncodedFrame>(FRAME_QUEUE_DEPTH);
+        let frame = |ts| Frame::new_rgba(16, 16, vec![0; 16 * 16 * 4], ts);
+        let encoder = {
+            let (slot, shared, run) = (slot.clone(), shared.clone(), run.clone());
+            std::thread::spawn(move || encoder_loop(Box::new(FakeEncoder), slot, tx, shared, run))
+        };
+        for ts in 1..=20 {
+            slot.put(frame(ts));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(shared.enc_count.load(Ordering::SeqCst), FRAME_QUEUE_DEPTH as u64, "nothing encoded for a full queue");
+
+        assert_eq!(rx.blocking_recv().unwrap().timestamp_us, 1);
+        assert_eq!(rx.blocking_recv().unwrap().timestamp_us, 2);
+        assert_eq!(rx.blocking_recv().unwrap().timestamp_us, 20, "the newest frame, not a stale one");
+        assert_eq!(shared.dropped_frames.load(Ordering::SeqCst), 17, "the bitrate control sees the congestion");
+        assert!(!shared.keyframe.load(Ordering::SeqCst), "no keyframe was forced");
+
+        // It also notices a sender that is gone while it waits.
+        for ts in 21..=23 {
+            slot.put(frame(ts));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(rx);
+        encoder.join().unwrap();
+        run.store(false, Ordering::SeqCst);
     }
 
     /// The last bitrate any `FakeEncoder` was switched to.
