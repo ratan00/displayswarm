@@ -76,7 +76,7 @@ pub async fn handle(core: &DaemonCore, op: &str, args: &Value) -> Result<Value, 
         "list_trusted" => Ok(json!({ "trusted": trusted() })),
         "revoke" => {
             let id = args.get("device_id").and_then(Value::as_str).ok_or("revoke needs device_id")?;
-            Ok(json!({ "revoked": pairing.revoke(id) }))
+            Ok(json!({ "revoked": core.session_manager().revoke(id) }))
         }
         other => Err(format!("wifi: unsupported operation {other:?}")),
     }

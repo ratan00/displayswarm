@@ -29,6 +29,13 @@
 //! takes at most [`MAX_OFFER_ATTEMPTS`] wrong proofs from all addresses
 //! together, then it is void and new offers are refused for [`LOCKOUT`].
 //!
+//! A phone can ask for a PIN with nobody at the PC, so guessing must not be able
+//! to go on unattended: from the [`FREE_GUESSES`]th wrong proof since the last
+//! pairing, each one makes phones wait longer for the next PIN (doubling from
+//! [`LOCKOUT`] to [`MAX_REQUEST_WAIT`]), and after [`MAX_OFFER_ATTEMPTS`] such a PIN
+//! lasts for one wrong guess. A PIN or code the user opens on the PC is not
+//! held up by this.
+//!
 //! Before a phone is authenticated the host reads nothing but small
 //! `PairRequest` frames on the control channel ([`read_pair_request`]), so an
 //! unauthenticated peer cannot make it buffer more than a few kilobytes.
@@ -66,6 +73,10 @@ pub const MAX_OFFER_ATTEMPTS: u32 = 10;
 pub const MAX_PAIR_FRAME: usize = 4096;
 /// How long new offers are refused after an offer was exhausted.
 pub const LOCKOUT: Duration = Duration::from_secs(30);
+/// Wrong proofs since the last pairing before phones must wait for a new PIN.
+pub const FREE_GUESSES: u32 = 3;
+/// The longest that wait gets.
+pub const MAX_REQUEST_WAIT: Duration = Duration::from_secs(3600);
 /// How long a PIN requested by a phone stays valid.
 pub const PIN_TTL: Duration = Duration::from_secs(120);
 /// How long a QR code shown by the user stays valid.
@@ -109,6 +120,12 @@ pub fn random_pin() -> String {
             return format!("{:06}", n % 1_000_000);
         }
     }
+}
+
+/// How long phones wait for a new PIN after `streak` wrong proofs in a row.
+fn request_wait(streak: u32) -> Option<Duration> {
+    let doublings = streak.checked_sub(FREE_GUESSES)?;
+    Some((LOCKOUT * 2u32.pow(doublings.min(16))).min(MAX_REQUEST_WAIT))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -260,6 +277,8 @@ struct Offer {
     secret: Vec<u8>,
     expires: Instant,
     wrong: u32,
+    /// A phone asked for it, rather than the user on the PC.
+    by_phone: bool,
 }
 
 #[derive(Default)]
@@ -271,6 +290,10 @@ struct State {
     /// Every address is refused new offers until then (an offer was exhausted).
     locked_until: Option<Instant>,
     last_pin_request: Option<Instant>,
+    /// Wrong proofs from everyone since the last successful pairing.
+    wrong_streak: u32,
+    /// Phones get no new PIN by asking until then.
+    requests_blocked_until: Option<Instant>,
     /// Wrong proofs per source address since the newest offer was opened.
     peer_wrong: HashMap<Option<IpAddr>, u32>,
     /// Addresses locked out, until when.
@@ -413,6 +436,11 @@ impl PairingManager {
         })
     }
 
+    /// Whether a phone that authenticated as `device_id` may still be connected.
+    pub fn admits(&self, device_id: &str) -> bool {
+        self.allow_unpaired() || self.trust().devices.iter().any(|d| d.device_id == device_id)
+    }
+
     /// The live offer, if any (expired ones are dropped).
     pub fn pending_offer(&self) -> Option<OfferInfo> {
         let mut st = self.state();
@@ -447,7 +475,7 @@ impl PairingManager {
             return None;
         }
         let pin = random_pin();
-        st.set_offer(OfferKind::Pin, Offer { secret: pin.clone().into_bytes(), expires: Instant::now() + ttl, wrong: 0 });
+        st.set_offer(OfferKind::Pin, Offer { secret: pin.clone().into_bytes(), expires: Instant::now() + ttl, wrong: 0, by_phone: false });
         drop(st);
         log::info!("PAIRING PIN: {pin} (valid {} s)", ttl.as_secs());
         self.emit(PairEvent::PinRequested { device_id: String::new(), device_name: String::new(), pin: pin.clone(), valid_for: ttl });
@@ -469,7 +497,7 @@ impl PairingManager {
             return None;
         }
         let secret = random_bytes::<16>();
-        st.set_offer(OfferKind::Qr, Offer { secret: secret.to_vec(), expires: Instant::now() + ttl, wrong: 0 });
+        st.set_offer(OfferKind::Qr, Offer { secret: secret.to_vec(), expires: Instant::now() + ttl, wrong: 0, by_phone: false });
         drop(st);
         Some(QrOffer { payload: qr_payload(host_name, host_addr, port, fingerprint, &secret), valid_for: ttl })
     }
@@ -534,12 +562,15 @@ impl PairingManager {
             if st.pin.is_some() {
                 return respond(PAIR_PIN_REQUIRED, "Enter the PIN shown on the PC", vec![], false, false);
             }
+            if st.requests_blocked_until.is_some_and(|t| t > now) {
+                return respond(PAIR_LOCKED, "Too many wrong PINs. Start pairing on the PC, or try again later.", vec![], false, true);
+            }
             if st.last_pin_request.is_some_and(|t| now.duration_since(t) < PIN_REQUEST_GAP) {
                 return respond(PAIR_DISABLED, "Pairing was just requested; wait a moment", vec![], false, true);
             }
             let pin = random_pin();
             st.last_pin_request = Some(now);
-            st.set_offer(OfferKind::Pin, Offer { secret: pin.clone().into_bytes(), expires: now + PIN_TTL, wrong: 0 });
+            st.set_offer(OfferKind::Pin, Offer { secret: pin.clone().into_bytes(), expires: now + PIN_TTL, wrong: 0, by_phone: true });
             drop(st);
             log::info!("PAIRING PIN for {device_name:?} ({device_id}): {pin}");
             self.emit(PairEvent::PinRequested {
@@ -565,6 +596,17 @@ impl PairingManager {
 
     /// Counts a wrong proof (the offer's count already raised) and answers it.
     fn wrong_attempt(&self, mut st: std::sync::MutexGuard<'_, State>, kind: OfferKind, peer: Option<IpAddr>, now: Instant, device_id: &str) -> Decision {
+        st.wrong_streak = st.wrong_streak.saturating_add(1);
+        if let Some(wait) = request_wait(st.wrong_streak) {
+            st.requests_blocked_until = Some(now + wait);
+        }
+        let guessed_out = st.wrong_streak > MAX_OFFER_ATTEMPTS && st.offer(kind).as_ref().is_some_and(|o| o.by_phone);
+        if guessed_out {
+            *st.offer(kind) = None;
+            drop(st);
+            self.emit(PairEvent::Failed { device_id: device_id.into(), reason: "too many wrong attempts".into() });
+            return respond(PAIR_LOCKED, "Too many wrong attempts. Start pairing on the PC.", vec![], false, true);
+        }
         if st.offer(kind).as_ref().is_some_and(|o| o.wrong >= MAX_OFFER_ATTEMPTS) {
             *st.offer(kind) = None;
             st.locked_until = Some(now + LOCKOUT);
@@ -590,6 +632,11 @@ impl PairingManager {
     /// Pairs `device_id`: stores a new token and answers with it (and, after
     /// SPAKE2, the host's confirmation appended).
     fn pair(&self, device_id: &str, device_name: &str, extra: &[u8]) -> Decision {
+        {
+            let mut st = self.state();
+            st.wrong_streak = 0;
+            st.requests_blocked_until = None;
+        }
         let token = random_bytes::<32>().to_vec();
         if let Err(e) = self.trust().add(device_id, device_name, &token) {
             log::warn!("Cannot save the trust store: {e}; the pairing lasts until the host restarts");
@@ -924,6 +971,43 @@ mod tests {
         assert!(!d.accepted, "the offer is void");
         assert!(m.open_pin_offer(Duration::from_secs(60)).is_none(), "and new offers wait out the lock-out");
     }
+    #[test]
+    fn guessing_makes_phones_wait_ever_longer_for_a_pin_but_not_the_user() {
+        assert_eq!(request_wait(FREE_GUESSES - 1), None);
+        assert_eq!(request_wait(FREE_GUESSES), Some(LOCKOUT));
+        assert_eq!(request_wait(FREE_GUESSES + 2), Some(LOCKOUT * 4));
+        assert_eq!(request_wait(u32::MAX), Some(MAX_REQUEST_WAIT));
+
+        let m = PairingManager::in_memory();
+        ask_pin(&m, None, "x");
+        let pin = pin_of(&m);
+        let wrong = if pin == "000000" { "000001" } else { "000000" };
+        for i in 0..FREE_GUESSES as u8 {
+            phone_attempt(&m, Some(IpAddr::from([10, 0, 0, i + 1])), &FP, &FP, "x", wrong);
+        }
+        m.close_offer();
+        let phone = Some(IpAddr::from([10, 0, 0, 99]));
+        assert_eq!(status(&ask_pin(&m, phone, "p")), PAIR_LOCKED, "asking gets no new PIN");
+        assert!(m.pending_offer().is_none());
+        // The user at the PC can still pair a phone, which clears the wait.
+        let pin = m.open_pin_offer(Duration::from_secs(60)).unwrap();
+        assert_eq!(status(&ask_pin(&m, phone, "p")), PAIR_PIN_REQUIRED);
+        assert!(phone_attempt(&m, phone, &FP, &FP, "p", &pin).0.accepted);
+        m.state().last_pin_request = None;
+        assert_eq!(status(&ask_pin(&m, phone, "q")), PAIR_PIN_REQUIRED);
+    }
+
+    #[test]
+    fn a_pin_a_phone_asked_for_lasts_one_guess_once_guessing_is_going_on() {
+        let m = PairingManager::in_memory();
+        m.state().wrong_streak = MAX_OFFER_ATTEMPTS;
+        ask_pin(&m, None, "x");
+        let pin = pin_of(&m);
+        let wrong = if pin == "000000" { "000001" } else { "000000" };
+        assert_eq!(status(&phone_attempt(&m, None, &FP, &FP, "x", wrong).0), PAIR_LOCKED);
+        assert!(m.pending_offer().is_none());
+    }
+
     #[test]
     fn two_phones_of_the_same_model_stay_paired() {
         let mut s = TrustStore::in_memory();

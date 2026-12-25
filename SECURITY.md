@@ -24,6 +24,8 @@ SHA-256 fingerprint and refuses a different one afterwards. A new phone pairs in
 - **PIN**: 6 digits, valid for 2 minutes, checked with SPAKE2 (RFC 9382) bound to the certificate,
   so captured traffic cannot be used to test guesses and a man in the middle cannot complete it.
   An address is locked out for 30 seconds after 3 wrong PINs, and an offer is void after 10.
+  Each further wrong PIN makes phones wait longer (up to an hour) before the PC shows a new one;
+  a PIN or code opened on the PC itself is not held up.
 
 After pairing the phone holds a random 32-byte token (sealed by the Android Keystore); the PC
 stores only its SHA-256.

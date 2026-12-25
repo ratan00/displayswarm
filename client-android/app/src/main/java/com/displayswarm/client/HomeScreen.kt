@@ -86,7 +86,7 @@ fun HomeScreen(state: ClientUiState, actions: ClientActions) {
     if (typing) AddressDialog(state, actions) { typing = false }
 
     val pcs = remember(state.hosts, state.knownHosts) { pcList(state.hosts, state.knownHosts) }
-    val status: @Composable () -> Unit = { StatusBanner(state.status) { forgettingLast = true } }
+    val status: @Composable () -> Unit = { StatusBanner(state.status, actions::disconnect) { forgettingLast = true } }
     val list: @Composable () -> Unit = { PcList(pcs, actions) { forgetting = it } }
     val connect: @Composable () -> Unit = { ConnectNew(state, actions) { typing = true } }
 
@@ -140,7 +140,7 @@ private fun Header(actions: ClientActions, state: ClientUiState, modifier: Modif
     }
 
 @Composable
-private fun StatusBanner(status: String, onForgetLast: () -> Unit) {
+private fun StatusBanner(status: String, onCancel: () -> Unit, onForgetLast: () -> Unit) {
     // The resting state needs no words.
     if (status.isBlank() || status == "Disconnected") return
     Surface(Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite }, shape = MaterialTheme.shapes.medium, color = Scheme.secondaryContainer) {
@@ -148,6 +148,7 @@ private fun StatusBanner(status: String, onForgetLast: () -> Unit) {
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (isBusy(status)) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp) else Icon(Icons.Filled.Info, null, Modifier.size(20.dp))
                 Text(status, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                if (isBusy(status) && !status.startsWith("Requesting")) TextButton(onClick = onCancel) { Text("Cancel") }
             }
             // A reinstalled or different OS on the same PC has a new certificate: offer the way out.
             if (status.contains("certificate changed")) Button(onClick = onForgetLast) { Text("Forget this PC and pair again") }

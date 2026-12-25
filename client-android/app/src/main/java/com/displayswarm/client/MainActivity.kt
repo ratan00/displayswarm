@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.view.KeyEvent
 import android.view.SurfaceHolder
@@ -34,7 +35,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, ClientActions 
 
     private companion object {
         const val TAG = "DisplaySwarmActivity"
-        const val RECONNECT_DELAY_MS = 3_000L
+        /** A session that lasted this long starts the retries afresh; one that keeps dying does not. */
+        const val STABLE_SESSION_MS = 10_000L
     }
 
     private lateinit var videoSurface: SurfaceView
@@ -69,8 +71,13 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, ClientActions 
     private var lastTarget: HostEntry? = null
     private var userDisconnected = true
     private var reconnectPending: Runnable? = null
-    /** One automatic retry after an established session drops; a failed attempt is never retried. */
-    private var reconnectsLeft = 0
+    /** What the user chose to connect to; [lastTarget] may be the same PC at a newer address. */
+    private var chosenTarget: HostEntry? = null
+    /** An established session is what automatic retries bring back; a first attempt that fails is not retried. */
+    private var hadSession = false
+    /** Retries since the last session that held. */
+    private var reconnectTries = 0
+    private var connectedAtMs = 0L
 
     /**
      * The wireless feature installs this to take over connecting to a discovered
@@ -191,6 +198,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, ClientActions 
         super.onResume()
         refreshUsbStatus()
         wifiHosts.startDiscovery()
+        // The user is looking: do not sit out the rest of a wait.
+        reconnectPending?.let { main.removeCallbacks(it); main.post(it) }
         // Re-asserting the overlay's focus on resume is what makes a hardware or
         // Bluetooth keyboard work straight after unlocking the phone.
         if (!touchOverlay.hasFocus()) touchOverlay.requestFocus()
@@ -387,15 +396,16 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, ClientActions 
     private fun connectScanned(scanned: QrPairing) {
         val qr = withDiscoveredAddress(scanned, hostsBeforeScan)
         // A connection still waiting for a PIN from the same PC must not swallow this one.
-        networkClient?.stop()
-        networkClient = null
+        dropNetworkClient()
         connectTcp(HostEntry(qr.hostName, qr.host, qr.port, "QR code"), wifiHosts.securityForQr(qr))
     }
 
     override fun disconnect() {
         userDisconnected = true
+        val waiting = reconnectPending != null
         cancelReconnect()
         disconnect(graceful = true)
+        if (waiting) showStatus("Disconnected") // no connection is left to say so
     }
 
     override fun requestRole(role: Int) {
@@ -416,6 +426,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, ClientActions 
 
     private var keyboardVisible = false
     private var sessionServiceOn = false
+    /** It says that the app is reconnecting. */
+    private var sessionServiceWaiting = false
 
     override fun setTouchMode(mode: TouchMode) {
         ui.touchMode = mode
@@ -567,8 +579,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, ClientActions 
         // made the host replace one with the other every few seconds.
         cancelReconnect()
         lastTarget = null
-        networkClient?.stop()
-        networkClient = null
+        dropNetworkClient()
         tcpSession = null
         aoaManager?.setVideoDecoder(videoDecoder)
         aoaManager?.connect(accessory)
@@ -578,10 +589,11 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, ClientActions 
     private val wifiHosts by lazy { WifiHosts(this) }
 
     /** [scanned]: the one-time security of a scanned pairing code, instead of what is remembered for [host]. */
-    private fun connectTcp(host: HostEntry, scanned: NetSecurity? = null) {
+    private fun connectTcp(host: HostEntry, scanned: NetSecurity? = null, retry: Boolean = false) {
         // Ensure video decoder is ready before connecting, otherwise every frame
         // arrives with nowhere to go and the screen stays black with no error.
-        if (!ensureDecoderReady()) {
+        // A retry can run with the app in the background; its surface comes back with the app.
+        if (!ensureDecoderReady() && !retry) {
             ui.status = "Video surface not ready yet, try again"
             return
         }
@@ -594,9 +606,13 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, ClientActions 
         }
         cancelReconnect()
         userDisconnected = false
-        reconnectsLeft = 0 // set again once this attempt is established
+        if (!retry) {
+            chosenTarget = host
+            hadSession = false
+            reconnectTries = 0
+        }
         lastTarget = host
-        networkClient?.stop()
+        dropNetworkClient()
         networkClient = NetworkClient(
             host = host.address.trim(),
             port = host.port,
@@ -615,8 +631,18 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, ClientActions 
             // TLS + pairing, unless the dev switch asks for plain TCP.
             security = if (scanned != null) scanned
             else if (wifiHosts.plainTcpForDev) null
-            else wifiHosts.securityFor(host.address.trim(), host.port, host.name, host.idPrefix) { hint -> PairingDialog.askPin(this, hint) }
+            else wifiHosts.securityFor(
+                host.address.trim(), host.port, host.name, host.idPrefix, mayPair = !retry,
+                confirmUnprotected = { PairingDialog.confirmUnprotected(this, host.name) }
+            ) { hint -> PairingDialog.askPin(this, hint) }
         ).also { it.start() }
+    }
+
+    /** Ends the network connection without its last status counting as a drop. */
+    private fun dropNetworkClient() {
+        val old = networkClient
+        networkClient = null
+        old?.stop()
     }
 
     private fun cancelReconnect() {
@@ -624,18 +650,26 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, ClientActions 
         reconnectPending = null
     }
 
-    /** Retries the last network target after an unexpected drop, while auto-reconnect is on. */
-    private fun scheduleReconnect() {
-        val target = lastTarget ?: return
-        if (userDisconnected || !settings.autoReconnect || reconnectPending != null || reconnectsLeft <= 0) return
-        reconnectsLeft--
+    /**
+     * After a session dropped, tries again for about a quarter of an hour, waiting longer each
+     * time: a router restart takes minutes. Every other try goes to where discovery last saw the
+     * PC, which may have a new address. False if there is nothing (more) to retry.
+     */
+    private fun scheduleReconnect(): Boolean {
+        val chosen = chosenTarget ?: return false
+        if (userDisconnected || !hadSession || !settings.autoReconnect || reconnectPending != null) return false
+        val delayMs = reconnectDelayMs(reconnectTries) ?: return false
+        reconnectTries++
         val r = Runnable {
             reconnectPending = null
             // Never reconnect over Wi-Fi while the cable carries a session.
-            if (!userDisconnected && networkClient == null && lastTarget != null && aoaManager?.isConnected() != true) connectTcp(target)
+            if (!userDisconnected && networkClient == null && lastTarget != null && aoaManager?.isConnected() != true) {
+                connectTcp(if (reconnectTries % 2 == 1) wifiHosts.latest(chosen) else chosen, retry = true)
+            }
         }
         reconnectPending = r
-        main.postDelayed(r, RECONNECT_DELAY_MS)
+        main.postDelayed(r, delayMs)
+        return true
     }
 
     /** What this phone tells the host about itself in the protocol v2 Hello. */
@@ -685,26 +719,40 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, ClientActions 
         ui.connected = connected
         if (connected) {
             cancelReconnect()
-            reconnectsLeft = 1
+            hadSession = true
+            if (connectedAtMs == 0L) connectedAtMs = SystemClock.elapsedRealtime()
             // The phone may have rotated between the Hello and now (USB starts while the app is launching).
             if ((panelSentW != displayWidth || panelSentH != displayHeight) && activeSession() != null) sendPanelSize()
             // Keep the process (and the host's audio) alive with the app minimised.
-            if (!sessionServiceOn) {
+            if (!sessionServiceOn || sessionServiceWaiting) {
                 sessionServiceOn = true
+                sessionServiceWaiting = false
                 SessionService.start(this, "Connected to the host \u2013 audio keeps playing in the background")
             }
         } else if (!isTransportBusy(status)) {
-            if (sessionServiceOn) {
-                sessionServiceOn = false
-                SessionService.stop(this)
-            }
+            if (connectedAtMs != 0L && SystemClock.elapsedRealtime() - connectedAtMs >= STABLE_SESSION_MS) reconnectTries = 0
+            connectedAtMs = 0L
             ui.metrics = ""
             txtNoVideoHint.visibility = View.GONE // nothing to be an input surface for
             ui.toolbarOpen = false
             ui.chooserOpen = false
-            if (networkClient != null && lastTarget != null) {
+            val ended = networkClient
+            var retrying = false
+            if (ended != null && lastTarget != null) {
                 networkClient = null // the transport already finished; allow a fresh connect
-                scheduleReconnect()
+                retrying = ended.retryable && scheduleReconnect()
+            }
+            if (retrying) {
+                ui.status = "Reconnecting to ${chosenTarget?.name}… ($status)"
+                // The service stays, so that Android does not freeze the app between tries.
+                if (sessionServiceOn && !sessionServiceWaiting) {
+                    sessionServiceWaiting = true
+                    SessionService.start(this, "Reconnecting to the PC")
+                }
+            } else if (sessionServiceOn) {
+                sessionServiceOn = false
+                sessionServiceWaiting = false
+                SessionService.stop(this)
             }
             refreshUsbStatus()
         }
@@ -816,4 +864,13 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, ClientActions 
         aoaManager = null
         videoDecoder?.release()
     }
+}
+
+/** The wait before automatic retry number [tries] (from 0), or null to give up. */
+fun reconnectDelayMs(tries: Int): Long? = when {
+    tries < 2 -> 3_000L
+    tries < 4 -> 5_000L
+    tries < 6 -> 15_000L
+    tries < 34 -> 30_000L
+    else -> null
 }

@@ -266,6 +266,11 @@ class ControlSession(
             .also { it.start() }
     }
 
+    /** The host ended the session on purpose (disconnected or unpaired there): do not reconnect by itself. */
+    @Volatile
+    var dismissed = false
+        private set
+
     fun byePacket(): ByteArray =
         Wire.Message.Bye(Wire.BYE_NORMAL, "client disconnect").encode()
 
@@ -328,6 +333,7 @@ class ControlSession(
                     else -> "Host closed the session"
                 }
                 Log.i(TAG, "BYE from host: reason=${msg.reason} text=${msg.text}")
+                if (msg.reason == Wire.BYE_NORMAL || msg.reason == Wire.BYE_VERSION_MISMATCH) dismissed = true
                 onEnded(status)
             }
             is Wire.Message.SetRole -> {

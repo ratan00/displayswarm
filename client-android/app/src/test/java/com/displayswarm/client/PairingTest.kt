@@ -189,6 +189,39 @@ class PairingTest {
     }
 
     @Test
+    fun anUnknownPcThatAsksForNoPinNeedsTheUsersWord() = runBlocking {
+        for (yes in listOf(false, true)) {
+            var trusted: ByteArray? = null
+            val sec = NetSecurity("dev1", "Phone", confirmUnprotected = { yes }, onAuthenticated = { _, t -> trusted = t })
+            try {
+                Pairing.perform(reader(resp(Wire.PAIR_OK)), {}, sec, fp)
+                assertTrue(yes)
+                assertEquals("remembered, without a token", 0, trusted!!.size)
+            } catch (e: PairingException) {
+                assertFalse(yes)
+                assertNull(trusted)
+            }
+        }
+        // Once remembered, its certificate is the proof, and it is not asked again.
+        val writes = mutableListOf<ByteArray>()
+        Pairing.perform(reader(resp(Wire.PAIR_OK)), { writes += it }, NetSecurity("dev1", "Phone", pinnedFingerprint = fp), fp)
+        assertEquals(Wire.PAIR_MODE_TOKEN, sent(writes).single().mode)
+    }
+
+    @Test
+    fun anAutomaticReconnectNeverAsksForAPin() = runBlocking {
+        val writes = mutableListOf<ByteArray>()
+        val sec = NetSecurity("dev1", "Phone", pinnedFingerprint = fp, token = byteArrayOf(5), mayPair = false, pinProvider = { fail(); null })
+        try {
+            Pairing.perform(reader(resp(Wire.PAIR_UNTRUSTED)), { writes += it }, sec, fp)
+            fail()
+        } catch (e: PairingException) {
+            assertTrue(e.message!!.contains("no longer knows"))
+        }
+        assertEquals("no PIN pops up on the PC", 1, writes.size)
+    }
+
+    @Test
     fun cancellingThePinDialogEndsPairing() = runBlocking {
         val sec = NetSecurity("dev1", "Phone", pinProvider = { null })
         try {

@@ -101,6 +101,16 @@ class HomeScreenTest {
         assertEquals(listOf("forgetLastPinnedHost"), called.map { it.first })
     }
 
+    @Test fun reconnectingCanBeCancelled() {
+        state.status = "Reconnecting to Office\u2026 (Disconnected)"
+        rule.mainClock.autoAdvance = false // the spinner never rests
+        show()
+        rule.mainClock.advanceTimeBy(500)
+        rule.onNodeWithText("Cancel").performClick()
+        rule.mainClock.advanceTimeBy(500)
+        assertEquals(listOf("disconnect"), called.map { it.first })
+    }
+
     @Test fun saysThatItIsSearching() {
         state.hosts = emptyList()
         rule.mainClock.autoAdvance = false

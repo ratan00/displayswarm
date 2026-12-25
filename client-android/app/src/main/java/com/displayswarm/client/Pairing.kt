@@ -57,7 +57,17 @@ class NetSecurity(
     val qrSecret: ByteArray? = null,
     /** Asks the user for the PIN shown on the PC; null cancels. [String] is a hint/error to show. */
     val pinProvider: suspend (hint: String) -> String? = { null },
-    /** Called once the host is authenticated: its fingerprint, and a new token if just paired. */
+    /**
+     * Asks the user whether to go on with a PC that lets phones in without a PIN, so nothing
+     * shows that it is theirs. Only on first contact; afterwards its certificate is pinned.
+     */
+    val confirmUnprotected: suspend () -> Boolean = { false },
+    /** False for an automatic reconnect: a PC that no longer trusts this phone ends it, without asking for a PIN. */
+    val mayPair: Boolean = true,
+    /**
+     * Called once the host is authenticated: its fingerprint, and a new token if just paired
+     * (empty from a PC the user trusted without a PIN).
+     */
     val onAuthenticated: (fingerprint: ByteArray, newToken: ByteArray?) -> Unit = { _, _ -> }
 )
 
@@ -126,18 +136,26 @@ object Pairing {
             throw PairingException(refusal(r))
         }
 
-        security.token?.let { token ->
+        // A pinned PC without a token is one that let this phone in without a PIN.
+        val token = security.token ?: ByteArray(0).takeIf { security.pinnedFingerprint != null }
+        if (token != null) {
             request(Wire.PAIR_MODE_TOKEN, token)
             val r = response()
             if (r.status == Wire.PAIR_OK) return finish(r)
             if (r.status != Wire.PAIR_UNTRUSTED) throw PairingException(refusal(r))
             // The host forgot this phone: fall through to a PIN.
+            if (!security.mayPair) throw PairingException("This PC no longer knows this phone. Connect again to pair.")
         }
 
         request(Wire.PAIR_MODE_PAKE, ByteArray(0))
         var r = response()
-        // A host started with pairing off lets the phone straight in.
-        if (r.status == Wire.PAIR_OK) return finish(r)
+        // A host started with pairing off lets the phone straight in. So does anyone
+        // posing as the user's PC, so an unknown one needs the user's word.
+        if (r.status == Wire.PAIR_OK) {
+            if (security.pinnedFingerprint != null) return finish(r)
+            if (!security.confirmUnprotected()) throw PairingException("Not connected: this PC did not ask for a PIN")
+            return security.onAuthenticated(fingerprint, r.token)
+        }
         if (r.status != Wire.PAIR_PIN_REQUIRED) throw PairingException(refusal(r))
         var hint = r.message
         while (true) {

@@ -17,8 +17,6 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.channels.BufferOverflow
 
 /**
  * Manages zero-setup native USB communication via Android Open Accessory (AOA 2.0).
@@ -57,9 +55,7 @@ class AoaManager(
 
     /** Outgoing packets of the current session; replaced for every session. */
     @Volatile
-    private var inputChannel = newInputChannel()
-
-    private fun newInputChannel() = Channel<ByteArray>(256, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    private var sendQueue = SendQueue()
 
     @Volatile
     private var isRunning = false
@@ -245,12 +241,12 @@ class AoaManager(
             outputStream = outStream
 
             endStatus = null
-            inputChannel = newInputChannel()
+            sendQueue = SendQueue()
             isRunning = true
             onStatusChanged(connectingStatus)
 
             // Launch worker coroutines
-            scope.launch { runAoaSession(inStream, outStream, inputChannel, gen) }
+            scope.launch { runAoaSession(inStream, outStream, sendQueue, gen) }
 
             return true
         } catch (e: Exception) {
@@ -264,7 +260,7 @@ class AoaManager(
     private suspend fun runAoaSession(
         rawIn: FileInputStream,
         rawOut: FileOutputStream,
-        channel: Channel<ByteArray>,
+        queue: SendQueue,
         gen: Int
     ) = withContext(Dispatchers.IO) {
         val safeIn = SafeAoaInputStream(rawIn)
@@ -308,7 +304,7 @@ class AoaManager(
             }
 
             // 3. Spawn input sender worker, then the session's senders/watchdog
-            inputJob = launch { sendWorker(out, channel) }
+            inputJob = launch { sendWorker(out, queue) }
             sessionJob = sess.start(this)
 
             // 4. Receive loop: every message goes to the session; video also to the decoder.
@@ -357,7 +353,7 @@ class AoaManager(
         } finally {
             sessionJob?.cancel()
             inputJob?.cancel()
-            channel.close()
+            queue.close()
             disconnect(gen)
             scheduleReconnect(gen)
         }
@@ -381,12 +377,13 @@ class AoaManager(
 
     fun queueInput(packet: ByteArray) {
         if (!isRunning) return
-        inputChannel.trySend(packet)
+        sendQueue.offer(packet)
     }
 
-    private suspend fun sendWorker(out: OutputStream, channel: Channel<ByteArray>) = withContext(Dispatchers.IO) {
+    private suspend fun sendWorker(out: OutputStream, queue: SendQueue) = withContext(Dispatchers.IO) {
         try {
-            for (packet in channel) {
+            while (true) {
+                val packet = queue.next() ?: break
                 if (!isActive || !isRunning) break
                 out.write(packet)
                 out.flush()
@@ -419,6 +416,7 @@ class AoaManager(
             disconnect()
             return
         }
+        val gen = generation
         val bye = sess.byePacket()
         byePacket = bye
         byeSent = CompletableDeferred()
@@ -426,7 +424,7 @@ class AoaManager(
         queueInput(bye)
         scope.launch {
             withTimeoutOrNull(500) { byeSent?.await() }
-            disconnect()
+            disconnect(gen)
         }
     }
 

@@ -26,7 +26,7 @@ use crate::protocol::wire::{
     ROLE_UNSET, VERSION, VIDEO_FRAGMENT,
 };
 use crate::transport::{tls::TlsIdentity, NetGate};
-use crate::transport::{connect_aoa_device, AoaConfig, AoaResetHandle, TransportStream};
+use crate::transport::{connect_aoa_device, AoaConfig, AoaResetHandle, AoaStream, TransportStream};
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -609,6 +609,16 @@ impl SessionManager {
         }
     }
 
+    /// Unpairs a phone and ends its session if that came in over the network. One
+    /// over USB stays: the cable is what vouches for it. False if it was not paired.
+    pub fn revoke(&self, device_id: &str) -> bool {
+        let revoked = self.pairing.revoke(device_id);
+        if let Some(e) = self.lock_sessions().get(device_id).filter(|e| !e.via_aoa) {
+            let _ = e.cmd_tx.send(SessionCmd::End(EndKind::ClientGone, "unpaired on the host".into()));
+        }
+        revoked
+    }
+
     /// Ends the device's session (if any) and forgets it.
     pub fn forget(&self, device_id: &str) {
         if let Some(e) = self.lock_sessions().get(device_id) {
@@ -627,27 +637,9 @@ impl SessionManager {
         let mut store = self.lock_store();
         let mut rec = match store.get(device_id) {
             Some(rec) => rec,
-            None => {
-                // The app gets a new id on every reinstall, so a device we have never
-                // seen under this name is most likely the old record's owner coming back:
-                // carry its role and options over instead of listing it twice.
-                let mut same_name: Vec<DeviceRecord> =
-                    store.all().into_iter().filter(|r| !name.is_empty() && r.name == name).collect();
-                same_name.sort_by_key(|r| r.last_seen);
-                let mut rec = DeviceRecord::new(device_id, name);
-                if let Some(old) = same_name.last() {
-                    rec.role = old.role;
-                    rec.target_output = old.target_output.clone();
-                    rec.panel_off = old.panel_off;
-                    rec.settings = old.settings.clone();
-                }
-                for old in &same_name {
-                    if let Err(e) = store.forget(&old.device_id) {
-                        log::warn!("Could not drop the old record {}: {e}", old.device_id);
-                    }
-                }
-                rec
-            }
+            // A new device, even if another one has this name: two phones of the
+            // same model send the same one, and each keeps its own record.
+            None => DeviceRecord::new(device_id, name),
         };
         if !name.is_empty() {
             rec.name = name.to_string();
@@ -1045,17 +1037,18 @@ where
         _ => None,
     };
 
-    let mut usb_scan_interval = tokio::time::interval(Duration::from_millis(1500));
-    usb_scan_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Accessories come from their own task: a USB probe can take seconds, and the
+    // loop below must keep accepting Wi-Fi phones meanwhile. Dropping the set
+    // aborts the task.
+    let (aoa_tx, mut aoa_rx) = mpsc::channel::<AoaStream>(1);
+    let mut usb_poll: JoinSet<()> = JoinSet::new();
     // DISPLAYSWARM_USB=0: network only, for a phone that charges from this PC
     // but should connect over Wi-Fi.
-    let usb_enabled = std::env::var("DISPLAYSWARM_USB").map(|v| v != "0").unwrap_or(true);
-    if !usb_enabled {
+    if std::env::var("DISPLAYSWARM_USB").map(|v| v != "0").unwrap_or(true) {
+        usb_poll.spawn(poll_usb(config.aoa_config.clone(), aoa_tx));
+    } else {
         log::info!("USB (AOA) polling is off (DISPLAYSWARM_USB=0)");
     }
-    // The probe repeats every 1.5 s, so a standing failure is reported at most
-    // once a minute.
-    let mut last_usb_warn: Option<std::time::Instant> = None;
 
     // Every session is tracked here so that stopping the server can wait for
     // them. Without this, `run_server` returned while sessions (and the capturer
@@ -1091,8 +1084,11 @@ where
                         let gate = gate.clone();
                         let connect = async move {
                             match gate {
-                                Some(g) => g.accept(stream).await.map(|(r, w, _device)| (r, w)),
-                                None => Ok(TransportStream::Tcp(stream).into_split()),
+                                Some(g) => g.accept(stream).await.map(|(r, w, device)| (r, w, Some(device))),
+                                None => {
+                                    let (r, w) = TransportStream::Tcp(stream).into_split();
+                                    Ok((r, w, None))
+                                }
                             }
                         };
                         spawn_client_session(
@@ -1109,62 +1105,41 @@ where
                     }
                     Err(e) => {
                         log::error!("TCP accept failed: {:?}", e);
+                        // Out of file descriptors, say: it fails again at once.
+                        tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                 }
             }
-            _ = usb_scan_interval.tick(), if usb_enabled => {
-                // Check if an Android accessory is available or can be switched via AOA
-                match connect_aoa_device(&config.aoa_config).await {
-                    Ok(Some(aoa_stream)) => {
-                        if manager.aoa_active() {
-                            // A live AOA session already owns the USB interface;
-                            // claiming it again would tear down the stream.
-                            log::debug!("Skipping AOA attach: a USB session is already streaming");
-                            drop(aoa_stream);
-                            continue;
-                        }
-                        log::info!("Client connected via Native USB AOA 2.0");
-                        let reset = aoa_stream.reset_handle();
-                        let (reader, writer) = TransportStream::Aoa(aoa_stream).into_split();
-
-                        spawn_client_session(
-                            &mut sessions,
-                            manager.clone(),
-                            async move { Ok((reader, writer)) },
-                            config.clone(),
-                            status_callback.clone(),
-                            stop_rx.clone(),
-                            "USB AOA client",
-                            Some(reset),
-                            None,
-                        );
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        let denied = e
-                            .downcast_ref::<nusb::Error>()
-                            .is_some_and(|n| n.kind() == nusb::ErrorKind::PermissionDenied);
-                        if denied {
-                            // Silent before: a phone in accessory mode without USB
-                            // debugging (18d1:2d00) gets no uaccess ACL, so the host
-                            // never opens it and the phone never reaches the app.
-                            if last_usb_warn.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
-                                last_usb_warn = Some(std::time::Instant::now());
-                                log::warn!(
-                                    "USB: permission denied opening the phone. Install the udev rule \
-                                     (packaging/udev/70-displayswarm-aoa.rules -> /etc/udev/rules.d/, then \
-                                     `udevadm control --reload` and replug), or turn on USB debugging."
-                                );
-                            }
-                        } else {
-                            log::debug!("USB AOA probe notice: {:?}", e);
-                        }
-                    }
+            Some(aoa_stream) = aoa_rx.recv() => {
+                if manager.aoa_active() {
+                    // A live AOA session already owns the USB interface;
+                    // claiming it again would tear down the stream.
+                    log::debug!("Skipping AOA attach: a USB session is already streaming");
+                    drop(aoa_stream);
+                    continue;
                 }
+                log::info!("Client connected via Native USB AOA 2.0");
+                let reset = aoa_stream.reset_handle();
+                let (reader, writer) = TransportStream::Aoa(aoa_stream).into_split();
+
+                spawn_client_session(
+                    &mut sessions,
+                    manager.clone(),
+                    async move { Ok((reader, writer, None)) },
+                    config.clone(),
+                    status_callback.clone(),
+                    stop_rx.clone(),
+                    "USB AOA client",
+                    Some(reset),
+                    None,
+                );
             }
         }
     }
 
+    // No new accessory may be claimed while the sessions wind down.
+    usb_poll.shutdown().await;
+    drop(aoa_rx);
     // Stop the listener first so nothing new can connect while we tear down.
     drop(listener);
 
@@ -1189,11 +1164,47 @@ where
     Ok(())
 }
 
-/// How long `run_server` waits for sessions to finish after a stop before
-/// aborting them.
+/// Looks for a phone to switch to, or claim as, a USB accessory every 1.5 s and
+/// hands each claimed one to `found`.
+async fn poll_usb(config: AoaConfig, found: mpsc::Sender<AoaStream>) {
+    let mut interval = tokio::time::interval(Duration::from_millis(1500));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // The probe repeats, so a standing failure is reported at most once a minute.
+    let mut last_warn: Option<Instant> = None;
+    loop {
+        interval.tick().await;
+        match connect_aoa_device(&config).await {
+            Ok(Some(stream)) => {
+                if found.send(stream).await.is_err() {
+                    return;
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let denied =
+                    e.downcast_ref::<nusb::Error>().is_some_and(|n| n.kind() == nusb::ErrorKind::PermissionDenied);
+                if !denied {
+                    log::debug!("USB AOA probe notice: {e:?}");
+                } else if last_warn.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+                    // A phone in accessory mode without USB debugging (18d1:2d00)
+                    // gets no uaccess ACL, so the host cannot open it.
+                    last_warn = Some(Instant::now());
+                    log::warn!(
+                        "USB: permission denied opening the phone. Install the udev rule \
+                         (packaging/udev/70-displayswarm-aoa.rules -> /etc/udev/rules.d/, then \
+                         `udevadm control --reload` and replug), or turn on USB debugging."
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// How long a freshly claimed accessory may stay silent before the host logs a hint.
 pub const AOA_HELLO_WARN_AFTER: Duration = Duration::from_secs(20);
 
+/// How long `run_server` waits for sessions to finish after a stop before
+/// aborting them.
 pub const SESSION_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Where a client session is in its life, as the UI should present it.
@@ -1299,9 +1310,10 @@ fn spawn_client_session<R, W, F, C>(
     R: AsyncReadExt + Unpin + Send + 'static,
     W: AsyncWriteExt + Unpin + Send + 'static,
     F: Fn(String, String, String) + Send + Sync + 'static,
-    // Produces the byte stream. For the network this is where TLS and pairing
+    // Produces the byte stream, and the device id it authenticated as (none over
+    // USB). For the network this is where TLS and pairing
     // run, on the session's own task, so a slow phone never blocks the accept loop.
-    C: std::future::Future<Output = std::io::Result<(R, W)>> + Send + 'static,
+    C: std::future::Future<Output = std::io::Result<(R, W, Option<String>)>> + Send + 'static,
 {
     // NOTE: the session slot is *not* claimed here. It is claimed in
     // `handle_client_stream` once the Hello actually arrives, so that a
@@ -1341,11 +1353,11 @@ fn spawn_client_session<R, W, F, C>(
         let outcome = tokio::select! {
             outcome = async {
                 let mut stop_probe = stop_rx.clone();
-                let (reader, writer) = tokio::select! {
+                let (reader, writer, paired) = tokio::select! {
                     c = connect => c?,
                     _ = wait_for_stop(&mut stop_probe) => return Ok("server stopping".to_string()),
                 };
-                handle_client_stream(reader, writer, &config, &manager, aoa_reset_present, udp_path, &mut stop_rx, &report).await
+                handle_client_stream(reader, writer, &config, &manager, paired.as_deref(), aoa_reset_present, udp_path, &mut stop_rx, &report).await
             } => outcome,
             _ = watchdog => unreachable!("the watchdog never completes"),
         };
@@ -2253,12 +2265,14 @@ where
     message.into()
 }
 
-/// Handles one client from Hello to teardown.
+/// Handles one client from Hello to teardown. `paired` is the device id the
+/// connection authenticated as, on the secured network transport.
 async fn handle_client_stream<R, W>(
     mut reader: R,
     mut writer: W,
     config: &ServerConfig,
     manager: &Arc<SessionManager>,
+    paired: Option<&str>,
     via_aoa: bool,
     udp_path: Option<(std::net::IpAddr, std::net::IpAddr)>,
     stop_rx: &mut watch::Receiver<bool>,
@@ -2300,6 +2314,13 @@ where
             return Err(refuse(&mut writer, report, show, HELLO_VERSION_MISMATCH, BYE_VERSION_MISMATCH, why).await);
         }
     };
+
+    // The pairing vouches for one device: its phone must not take over the
+    // session, or the role, of another one by naming it here.
+    if paired.is_some_and(|id| id != hello.device_id) {
+        let why = "This phone identified itself differently than when it paired".to_string();
+        return Err(refuse(&mut writer, report, false, HELLO_REJECTED, BYE_ERROR, why).await);
+    }
 
     // The capturer and encoder are sized from these; a zero or absurd size
     // from an unauthenticated peer must not reach them (and 65535 would wrap to
@@ -2372,6 +2393,12 @@ where
             return Err(refuse(&mut writer, report, false, HELLO_BUSY, BYE_NORMAL, why).await);
         }
     };
+    // Unpaired between the gate and here: `revoke` found no session to end.
+    if paired.is_some_and(|id| !manager.pairing().admits(id)) {
+        drop(registration);
+        let why = "This phone is no longer paired with this PC".to_string();
+        return Err(refuse(&mut writer, report, false, HELLO_REJECTED, BYE_NORMAL, why).await);
+    }
     let resolution = Resolution {
         width: hello.width as u32,
         height: hello.height as u32,
@@ -3496,7 +3523,7 @@ mod tests {
             let report: Box<ReportFn> = Box::new(|_, _| {});
             let manager = test_manager(&Arc::new(Probe::default()), None, true);
             let result =
-                handle_client_stream(host_read, host_write, &ServerConfig::default(), &manager, false, None, &mut stop_rx, &*report).await;
+                handle_client_stream(host_read, host_write, &ServerConfig::default(), &manager, None, false, None, &mut stop_rx, &*report).await;
             assert!(result.is_err(), "{w}x{h}");
             let mut r = MessageReader::new(phone);
             match r.next().await.unwrap() {
@@ -3790,7 +3817,7 @@ mod tests {
             let manager = manager.clone();
             let task = tokio::spawn(async move {
                 let report: Box<ReportFn> = Box::new(|_, _| {});
-                handle_client_stream(host_read, host_write, &ServerConfig::default(), &manager, false, None, &mut stop_rx, &*report)
+                handle_client_stream(host_read, host_write, &ServerConfig::default(), &manager, None, false, None, &mut stop_rx, &*report)
                     .await
             });
             Phone { rx: MessageReader::new(phone_read), tx, task, stop }
@@ -4600,7 +4627,7 @@ mod tests {
                 loop {
                     let Ok((stream, _)) = listener.accept().await else { break };
                     let gate = gate.clone();
-                    let connect = async move { gate.accept(stream).await.map(|(r, w, _)| (r, w)) };
+                    let connect = async move { gate.accept(stream).await.map(|(r, w, id)| (r, w, Some(id))) };
                     spawn_client_session(
                         &mut sessions,
                         manager.clone(),
@@ -4649,7 +4676,7 @@ mod tests {
             }
             other => panic!("{other:?}"),
         };
-        w.write_all(&Message::Hello(sample_hello()).encode()).await.unwrap();
+        w.write_all(&Message::Hello(Hello { device_id: "dev1".into(), ..sample_hello() }).encode()).await.unwrap();
         loop {
             match r.next().await.unwrap() {
                 Message::HelloAck(a) => {
@@ -4676,14 +4703,62 @@ mod tests {
             Message::PairResponse { status, .. } => assert_eq!(status, PAIR_OK),
             other => panic!("{other:?}"),
         }
-        w.write_all(&Message::Hello(sample_hello()).encode()).await.unwrap();
+        w.write_all(&Message::Hello(Hello { device_id: "dev1".into(), ..sample_hello() }).encode()).await.unwrap();
         loop {
             if let Message::HelloAck(a) = r.next().await.unwrap() {
                 assert_eq!(a.status, HELLO_OK);
                 break;
             }
         }
+        assert_eq!(manager.session_count(), 1);
+
+        // Unpairing ends the running session, and the token is worthless after it.
+        assert!(manager.revoke("dev1"));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Message::Bye { reason, .. } = r.next().await.unwrap() {
+                    assert_eq!(reason, BYE_NORMAL, "the phone must not try again");
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the session ends");
+        assert!(!manager.pairing().admits("dev1"));
         let _ = stop_tx.send(true);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_a_paired_phone_cannot_pose_as_another() {
+        let manager = test_manager(&Arc::new(Probe::default()), None, true);
+        let mut victim = Phone::connect(&manager, hello_for("victim")).await;
+        ack_role(&mut victim).await;
+
+        let (mut phone, host) = tokio::io::duplex(64 * 1024);
+        let (host_read, host_write) = tokio::io::split(host);
+        phone.write_all(&Message::Hello(hello_for("victim")).encode()).await.unwrap();
+        let (_stop_tx, mut stop_rx) = watch::channel(false);
+        let report: Box<ReportFn> = Box::new(|_, _| {});
+        let config = ServerConfig::default();
+        let result =
+            handle_client_stream(host_read, host_write, &config, &manager, Some("intruder"), false, None, &mut stop_rx, &*report).await;
+        assert!(result.is_err());
+        match MessageReader::new(phone).next().await.unwrap() {
+            Message::HelloAck(a) => assert_eq!(a.status, HELLO_REJECTED),
+            other => panic!("{other:?}"),
+        }
+        assert!(!victim.task.is_finished(), "the other phone's session goes on");
+        assert_eq!(manager.session_count(), 1);
+        victim.finish().await;
+    }
+
+    #[test]
+    fn test_two_phones_with_one_name_keep_their_own_records() {
+        let manager = test_manager(&Arc::new(Probe::default()), None, true);
+        manager.touch_record("a", "samsung SM-S911B");
+        manager.save_role("a", Role::Tablet);
+        assert_eq!(manager.touch_record("b", "samsung SM-S911B").role, None);
+        assert_eq!(manager.touch_record("a", "samsung SM-S911B").role, Some(Role::Tablet));
     }
 }

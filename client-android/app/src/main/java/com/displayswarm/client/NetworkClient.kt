@@ -8,9 +8,8 @@ import java.io.IOException
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.channels.BufferOverflow
 
 class NetworkClient(
     private val host: String,
@@ -34,22 +33,25 @@ class NetworkClient(
         private const val TAG = "DisplaySwarmNetwork"
         private const val CONNECT_TIMEOUT_MS = 5000
         private const val READ_TIMEOUT_MS = 10000
-
-        /**
-         * Total handshake budget. Covers a full portal screen-share approval
-         * round-trip, which begins only after the HelloAck is sent.
-         */
-        private const val HANDSHAKE_TIMEOUT_MS = 60_000L
     }
 
+    /** The connection from its first moment, so that [stop] can end a connect or TLS handshake too. */
+    @Volatile
+    private var tcp: Socket? = null
+    /** [tcp], or TLS over it once that is up. */
+    @Volatile
     private var socket: Socket? = null
-    private var outputStream: OutputStream? = null
-    private val inputChannel = Channel<ByteArray>(256, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    private val sendQueue = SendQueue()
     private val isRunning = AtomicBoolean(false)
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     @Volatile
     private var session: ControlSession? = null
+
+    /** Whether trying again by itself can help: false once the user, the PC or a refusal ended it. */
+    @Volatile
+    var retryable = true
+        private set
 
     /** Final status text, set by whatever ended the connection first. */
     @Volatile
@@ -67,8 +69,10 @@ class NetworkClient(
         var sessionJob: Job? = null
         scope.launch {
             try {
-                onStatusChanged("Connecting to $host:$port...")
+                report("Connecting to $host:$port...")
                 val sock = Socket()
+                tcp = sock
+                if (!isRunning.get()) throw IOException("stopped") // stop() may have missed it
                 sock.tcpNoDelay = true // Disable Nagle's algorithm for minimal latency
                 sock.sendBufferSize = 64 * 1024
                 sock.receiveBufferSize = 1024 * 1024 // 1MB buffer for video frames
@@ -85,22 +89,28 @@ class NetworkClient(
                 var stream: Socket = sock
                 var hostFingerprint: ByteArray? = null
                 if (security != null) {
-                    onStatusChanged("Securing the connection...")
+                    report("Securing the connection...")
+                    // The read timeout covers the handshake and each pairing answer.
                     val (ssl, fp) = PinnedTls.wrap(sock, host, port, security.pinnedFingerprint)
                     stream = ssl
+                    ssl.soTimeout = READ_TIMEOUT_MS // some TLS sockets keep a timeout of their own
                     hostFingerprint = fp
                 }
                 socket = stream
                 val out = BufferedOutputStream(stream.getOutputStream(), 16 * 1024)
                 val reader = Wire.FrameReader(BufferedInputStream(stream.getInputStream(), 1024 * 1024))
-                outputStream = out
 
-                // The handshake has its own resend/give-up timing; no read timeout here.
-                sock.soTimeout = 0
                 if (security != null && hostFingerprint != null) {
-                    onStatusChanged("Pairing...")
-                    Pairing.perform(reader, { out.write(it); out.flush() }, security, hostFingerprint)
+                    report("Pairing...")
+                    try {
+                        Pairing.perform(reader, { out.write(it); out.flush() }, security, hostFingerprint)
+                    } catch (e: SocketTimeoutException) {
+                        throw IOException("the PC stopped answering while pairing")
+                    }
                 }
+                // The handshake has its own resend/give-up timing; no read timeout from here.
+                sock.soTimeout = 0
+                stream.soTimeout = 0
                 val ack = Handshake.perform(reader, hello, { out.write(it); out.flush() }, {
                     try { stream.shutdownInput() } catch (_: Exception) {} // not supported on TLS sockets
                     stream.close()
@@ -141,12 +151,15 @@ class NetworkClient(
                 }
             } catch (e: PairingException) {
                 Log.w(TAG, "Pairing failed: ${e.message}")
+                retryable = false
                 endStatus = endStatus ?: e.message
             } catch (e: javax.net.ssl.SSLException) {
                 Log.w(TAG, "TLS failed: ${e.message}")
+                if (generateSequence<Throwable>(e) { it.cause }.any { it is java.security.cert.CertificateException }) retryable = false
                 endStatus = endStatus ?: "Secure connection failed: ${e.cause?.message ?: e.message}"
             } catch (e: Wire.HandshakeException) {
                 Log.w(TAG, "Handshake failed: ${e.message}")
+                if (e.message != Handshake.NO_ANSWER) retryable = false
                 endStatus = endStatus ?: e.message
             } catch (e: ProtocolException) {
                 Log.w(TAG, "Protocol error: ${e.message}")
@@ -166,18 +179,25 @@ class NetworkClient(
             } finally {
                 sessionJob?.cancel()
                 finish()
+                cleanupSocket() // finish() did nothing if stop() came first
             }
         }
     }
 
+    /** Progress of a connection still wanted; [finish] reports the end. */
+    private fun report(status: String) {
+        if (isRunning.get()) onStatusChanged(status)
+    }
+
     fun queueInput(packet: ByteArray) {
         if (!isRunning.get()) return
-        inputChannel.trySend(packet)
+        sendQueue.offer(packet)
     }
 
     private suspend fun sendWorker(out: OutputStream) = withContext(Dispatchers.IO) {
         try {
-            for (packet in inputChannel) {
+            while (true) {
+                val packet = sendQueue.next() ?: break
                 if (!isActive || !isRunning.get()) break
                 out.write(packet)
                 out.flush()
@@ -193,12 +213,16 @@ class NetworkClient(
             socket?.close()
         } catch (_: Exception) {}
         socket = null
-        outputStream = null
+        try {
+            tcp?.close()
+        } catch (_: Exception) {}
+        tcp = null
     }
 
     /** Ends the session with [status] as the final text (host BYE or a silent link). */
     private fun endSession(status: String) {
         endStatus = endStatus ?: status
+        if (session?.dismissed == true) retryable = false
         cleanupSocket() // unblocks the receive loop, whose cleanup reports the status
     }
 
@@ -209,12 +233,14 @@ class NetworkClient(
         session = null
         onSessionChanged(null)
         cleanupSocket()
+        sendQueue.close()
         scope.cancel()
         onStatusChanged(endStatus ?: "Disconnected")
         endStatus = null
     }
 
     fun stop() {
+        retryable = false
         finish()
     }
 
@@ -224,6 +250,7 @@ class NetworkClient(
      * written, or after a short timeout if the link is already stuck.
      */
     fun stopGracefully() {
+        retryable = false
         val sess = session
         if (!isRunning.get() || sess == null) {
             finish()

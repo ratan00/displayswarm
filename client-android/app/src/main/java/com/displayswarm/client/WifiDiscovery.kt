@@ -111,6 +111,12 @@ fun selectKnownHost(known: List<KnownHost>, host: String, port: Int, idPrefix: S
     if (idPrefix.isNotEmpty()) known.firstOrNull { it.fingerprintHex.startsWith(idPrefix) }
     else known.filter { it.host == host && it.port == port }.maxByOrNull { it.lastSeen }
 
+/** [target] at the address its saved PC was last seen at, recognised by certificate; unchanged if it is not saved. */
+fun latestAddress(target: HostEntry, known: List<KnownHost>): HostEntry {
+    val k = selectKnownHost(known, target.address.trim(), target.port, target.idPrefix) ?: return target
+    return target.copy(address = k.host, port = k.port, idPrefix = k.fingerprintHex.take(16))
+}
+
 /** The discovered host that should be connected to automatically, if any. */
 fun pickAutoConnect(found: List<HostInfo>, known: List<KnownHost>, enabled: Boolean): Pair<HostInfo, KnownHost>? {
     if (!enabled) return null
@@ -159,6 +165,7 @@ class WifiHosts(context: Context) {
     fun autoConnectCandidate(): Pair<HostInfo, KnownHost>? = pickAutoConnect(_hosts.value, _known.value, autoConnect)
 
     private var listener: NsdManager.DiscoveryListener? = null
+    private val retry = android.os.Handler(android.os.Looper.getMainLooper())
     private val resolveQueue = ArrayDeque<NsdServiceInfo>()
     private var resolving = false
     private val byInstance = LinkedHashMap<String, HostInfo>()
@@ -173,7 +180,10 @@ class WifiHosts(context: Context) {
             override fun onDiscoveryStopped(serviceType: String) {}
             override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
                 Log.w(TAG, "mDNS discovery failed: $errorCode")
-                listener = null
+                val mine = this
+                synchronized(this@WifiHosts) { if (listener === mine) listener = null else return }
+                // Usually passing (Wi-Fi still coming up); stopDiscovery() cancels the retry.
+                retry.postDelayed({ startDiscovery() }, DISCOVERY_RETRY_MS)
             }
             override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
         }
@@ -188,6 +198,7 @@ class WifiHosts(context: Context) {
 
     @Synchronized
     fun stopDiscovery() {
+        retry.removeCallbacksAndMessages(null)
         listener?.let { try { nsd.stopServiceDiscovery(it) } catch (_: Exception) {} }
         listener = null
         byInstance.clear()
@@ -211,8 +222,14 @@ class WifiHosts(context: Context) {
             nsd.resolveService(next, object : NsdManager.ResolveListener {
                 override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) = done()
                 override fun onServiceResolved(info: NsdServiceInfo) {
-                    val host = pickAddress(info)?.let { preferIpv4(it, info.attributes) }
-                    val h = if (host == null) null else HostInfo.fromTxt(info.serviceName, host, info.port, info.attributes)
+                    // The records come from the network: a malformed one is skipped.
+                    val h = try {
+                        pickAddress(info)?.let { preferIpv4(it, info.attributes) }
+                            ?.let { HostInfo.fromTxt(info.serviceName, it, info.port, info.attributes) }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Unusable record from ${info.serviceName}: ${e.message}")
+                        null
+                    }
                     synchronized(this@WifiHosts) {
                         if (h != null) {
                             byInstance[info.serviceName] = h
@@ -229,14 +246,16 @@ class WifiHosts(context: Context) {
                 }
             })
         } catch (e: Exception) {
+            Log.w(TAG, "Could not look up ${next.serviceName}: ${e.message}")
             resolving = false
+            resolveNext() // the ones behind it must not wait for the next discovery
         }
     }
 
     /** When only an IPv6 address came back, use an IPv4 one from the host's TXT `ip` (the one on our subnet if we can tell). */
     private fun preferIpv4(host: String, txt: Map<String, ByteArray?>): String {
         if (!host.contains(':')) return host
-        val ips = txt["ip"]?.toString(Charsets.UTF_8)?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+        val ips = txt["ip"]?.toString(Charsets.UTF_8)?.split(',')?.map { it.trim() }?.filter(IPV4::matches).orEmpty() // no names: those would be looked up
         if (ips.isEmpty()) return host
         val mine = try {
             java.net.NetworkInterface.getNetworkInterfaces().toList().filter { it.isUp && !it.isLoopback }
@@ -288,6 +307,9 @@ class WifiHosts(context: Context) {
         return true
     }
 
+    /** [target] where its PC was last seen: a router restart can give it a new address. */
+    fun latest(target: HostEntry): HostEntry = latestAddress(target, _known.value)
+
     fun forget(k: KnownHost) {
         store.forget(k.fingerprintHex)
         _known.value = store.all()
@@ -303,6 +325,8 @@ class WifiHosts(context: Context) {
         port: Int,
         name: String,
         idPrefix: String = "",
+        mayPair: Boolean = true,
+        confirmUnprotected: suspend () -> Boolean = { false },
         pinProvider: suspend (String) -> String?
     ): NetSecurity {
         // By certificate id when discovery gave one (the address may be shared or changed);
@@ -315,6 +339,8 @@ class WifiHosts(context: Context) {
             pinnedFingerprint = k?.fingerprint?.takeIf { it.size == 32 },
             token = k?.token,
             pinProvider = pinProvider,
+            confirmUnprotected = confirmUnprotected,
+            mayPair = mayPair,
             onAuthenticated = { fp, newToken -> remember(host, port, name, fp, newToken, k) }
         )
     }
@@ -340,7 +366,9 @@ class WifiHosts(context: Context) {
 
     companion object {
         private const val TAG = "DisplaySwarmWifi"
+        private val IPV4 = Regex("""\d{1,3}(\.\d{1,3}){3}""")
         private const val PREFS = "displayswarm_wifi"
+        private const val DISCOVERY_RETRY_MS = 5_000L
         private const val KEY_KNOWN = "known_hosts"
         private const val KEY_AUTO = "auto_connect"
         private const val KEY_PLAIN = "plain_tcp_dev"
