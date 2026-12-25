@@ -39,13 +39,11 @@ packaging/appimage/build/
 *.AppImage
 *.deb
 *.pkg.tar.zst
-dist/
 
 # --- release packages ---
-dist/
+# Only the root one: host/dist/ holds the installer and is tracked.
+/dist/
 .agent-target/
 packaging/arch/pkg/
 packaging/arch/src/
-*.pkg.tar.zst
-*.AppImage
 .claude/

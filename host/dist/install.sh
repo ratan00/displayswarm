@@ -28,7 +28,7 @@ done
 
 mkdir -p "$prefix/bin" "$HOME/.config/systemd/user" "$prefix/share/applications"
 install -m 755 "$bindir_src/displayswarm" "$bindir_src/displayswarm-hostd" "$prefix/bin/"
-sed "s#^ExecStart=.*#ExecStart=$prefix/bin/displayswarm-hostd#" "$here/displayswarm-hostd.service" \
+sed "s#^ExecStart=.*#ExecStart=$prefix/bin/displayswarm-hostd#" "$here/../../packaging/displayswarm-hostd.service" \
     > "$HOME/.config/systemd/user/displayswarm-hostd.service"
 cat > "$prefix/share/applications/displayswarm.desktop" <<EOF
 [Desktop Entry]

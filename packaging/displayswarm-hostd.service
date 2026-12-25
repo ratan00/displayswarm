@@ -1,6 +1,8 @@
+# The one source of this unit: the .deb and the Arch package install it as it is,
+# host/dist/install.sh with ExecStart pointed at where it put the binary.
 [Unit]
 Description=DisplaySwarm host daemon (phone as a display and input device)
-Documentation=https://github.com/
+Documentation=https://github.com/ratan00/displayswarm
 # The tray icon and portals need the graphical session.
 After=graphical-session.target pipewire.service
 PartOf=graphical-session.target
