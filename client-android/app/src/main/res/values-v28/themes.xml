@@ -1,5 +1,14 @@
 <resources>
-    <style name="Theme.DisplaySwarm" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+    <style name="Theme.DisplaySwarm" parent="Theme.MaterialComponents.NoActionBar">
+        <item name="colorPrimary">@color/vm_accent</item>
+        <item name="colorOnPrimary">@color/vm_on_accent</item>
+        <item name="colorSecondary">@color/vm_accent</item>
+        <item name="colorOnSecondary">@color/vm_on_accent</item>
+        <item name="colorAccent">@color/vm_accent</item>
+        <item name="colorSurface">@color/vm_surface_high</item>
+        <item name="colorOnSurface">@color/vm_text</item>
+        <item name="android:colorBackgroundFloating">@color/vm_surface_high</item>
+        <item name="android:colorBackground">@color/vm_bg</item>
         <item name="android:windowNoTitle">true</item>
         <item name="android:windowActionBar">false</item>
         <item name="android:windowFullscreen">true</item>

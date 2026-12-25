@@ -27,7 +27,7 @@ class ShortcutBarView(context: Context, private val ui: ClientUiState, private v
     init {
         isHorizontalScrollBarEnabled = false
         overScrollMode = OVER_SCROLL_IF_CONTENT_SCROLLS
-        setBackgroundColor(Color.parseColor("#E61E1E2E"))
+        setBackgroundColor(ContextCompat.getColor(context, R.color.vm_overlay))
         visibility = GONE
         val row = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -69,7 +69,7 @@ class ShortcutBarView(context: Context, private val ui: ClientUiState, private v
 
     /** Shows the latched modifiers (call when [ClientUiState.latchedMeta] changes). */
     fun refresh() {
-        val active = ContextCompat.getColor(context, R.color.vm_surface_variant)
+        val active = ContextCompat.getColor(context, R.color.vm_accent_container)
         val idle = Color.TRANSPARENT
         for ((chip, bit) in chips) {
             chip.chipBackgroundColor = ColorStateList.valueOf(if (ui.latchedMeta and bit != 0) active else idle)

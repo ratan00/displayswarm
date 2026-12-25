@@ -1,5 +1,14 @@
 <resources>
-    <style name="Theme.DisplaySwarm" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+    <style name="Theme.DisplaySwarm" parent="Theme.MaterialComponents.NoActionBar">
+        <item name="colorPrimary">@color/vm_accent</item>
+        <item name="colorOnPrimary">@color/vm_on_accent</item>
+        <item name="colorSecondary">@color/vm_accent</item>
+        <item name="colorOnSecondary">@color/vm_on_accent</item>
+        <item name="colorAccent">@color/vm_accent</item>
+        <item name="colorSurface">@color/vm_surface_high</item>
+        <item name="colorOnSurface">@color/vm_text</item>
+        <item name="android:colorBackgroundFloating">@color/vm_surface_high</item>
+        <item name="android:colorBackground">@color/vm_bg</item>
         <item name="android:windowNoTitle">true</item>
         <item name="android:windowActionBar">false</item>
         <item name="android:windowFullscreen">true</item>
@@ -9,16 +18,22 @@
     </style>
     <!-- Opaque, so the window below stops drawing while settings scroll: a translucent window
          makes the compositor blend the live video under every scrolled frame, which stuttered. -->
-    <style name="Theme.DisplaySwarm.Settings" parent="Theme.MaterialComponents.NoActionBar">
+    <style name="Theme.DisplaySwarm.Settings" parent="Theme.Material3.Dark.NoActionBar">
         <item name="android:windowBackground">@color/vm_bg</item>
         <item name="android:statusBarColor">@color/vm_bg</item>
         <item name="android:navigationBarColor">@color/vm_bg</item>
         <item name="android:windowLightStatusBar">false</item>
         <item name="colorPrimary">@color/vm_accent</item>
-        <item name="colorOnPrimary">@color/vm_bg</item>
+        <item name="colorOnPrimary">@color/vm_on_accent</item>
+        <item name="colorPrimaryContainer">@color/vm_accent_container</item>
+        <item name="colorOnPrimaryContainer">@color/vm_on_accent_container</item>
         <item name="colorSecondary">@color/vm_accent</item>
-        <item name="colorSurface">@color/vm_surface</item>
+        <item name="colorSecondaryContainer">@color/vm_accent_container</item>
+        <item name="colorOnSecondaryContainer">@color/vm_on_accent_container</item>
+        <item name="colorSurface">@color/vm_bg</item>
         <item name="colorOnSurface">@color/vm_text</item>
+        <item name="colorOnSurfaceVariant">@color/vm_text_muted</item>
+        <item name="colorSurfaceContainerHighest">@color/vm_surface_variant</item>
         <item name="android:colorBackground">@color/vm_bg</item>
     </style>
 </resources>

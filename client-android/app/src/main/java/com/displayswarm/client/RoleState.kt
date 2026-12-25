@@ -57,21 +57,21 @@ data class RoleState(
         }
 
         fun description(role: Int): String = when (role) {
-            Wire.ROLE_MIRROR -> "Show a copy of the host screen"
-            Wire.ROLE_EXTEND -> "Extra desktop area"
-            Wire.ROLE_MIRROR_WINDOW -> "Show one host window"
+            Wire.ROLE_MIRROR -> "Show a copy of the PC's screen"
+            Wire.ROLE_EXTEND -> "More desktop space beside the PC's screen"
+            Wire.ROLE_MIRROR_WINDOW -> "Show one window of the PC"
             Wire.ROLE_PHONE_PRIMARY -> "Use this phone as the main screen"
             Wire.ROLE_TABLET -> "Pen and touch input only, no video"
             Wire.ROLE_INPUT_PAD -> "Touchpad and keyboard only, no video"
-            Wire.ROLE_SOUND_ONLY -> "Play the host's audio only; no video, lowest power use"
+            Wire.ROLE_SOUND_ONLY -> "Play the PC's sound, no video. Lowest power use"
             else -> ""
         }
 
         /** Hint shown on the plain surface of a role without video. */
         fun hint(role: Int): String = when (role) {
-            Wire.ROLE_TABLET -> "Drawing tablet\nDraw here; input goes to the host"
-            Wire.ROLE_INPUT_PAD -> "Input pad\nMove and tap here to control the host"
-            Wire.ROLE_SOUND_ONLY -> "Sound only\nThe host's audio plays on this device"
+            Wire.ROLE_TABLET -> "Drawing tablet\nDraw here; input goes to the PC"
+            Wire.ROLE_INPUT_PAD -> "Input pad\nMove and tap here to control the PC"
+            Wire.ROLE_SOUND_ONLY -> "Sound only\nThe PC's sound plays on this device"
             else -> ""
         }
     }

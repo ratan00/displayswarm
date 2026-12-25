@@ -1,98 +1,94 @@
 package com.displayswarm.client
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.drag
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.size
-import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.input.pointer.positionChange
-import kotlin.math.roundToInt
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.layout.offset
-import androidx.compose.material.icons.filled.DragHandle
-import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.unit.IntSize
+import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.AddToQueue
+import androidx.compose.material.icons.filled.Apps
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Dashboard
+import androidx.compose.material.icons.filled.DragHandle
+import androidx.compose.material.icons.filled.Draw
+import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.Monitor
 import androidx.compose.material.icons.filled.Mouse
-import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.ScreenLockRotation
 import androidx.compose.material.icons.filled.ScreenRotation
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.TouchApp
-import androidx.compose.material.icons.filled.VolumeOff
-import androidx.compose.material.icons.filled.VolumeUp
-import androidx.compose.material.icons.filled.FitScreen
-import androidx.compose.material.icons.filled.OpenInFull
-import androidx.compose.material.icons.filled.Apps
+import androidx.compose.material.icons.filled.WebAsset
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.IconToggleButton
-import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import kotlin.math.roundToInt
 
 /** A host the phone can connect to over the network, for the connect screen. */
 /** [idPrefix]: first hex digits of the host certificate fingerprint from discovery, to find an existing pairing when the address changed. */
@@ -108,11 +104,12 @@ class ClientUiState(val settings: AppSettings) {
     var status by mutableStateOf("Disconnected")
     var metrics by mutableStateOf("")
     var role by mutableStateOf(RoleState())
-    var usbStatus by mutableStateOf("No USB cable detected")
+    /** A cable to the PC is plugged in. */
+    var usbReady by mutableStateOf(false)
     var hosts by mutableStateOf<List<HostEntry>>(emptyList())
     /** PCs this phone is paired with (for the Forget action). */
     var knownHosts by mutableStateOf<List<KnownHost>>(emptyList())
-    var manualHost by mutableStateOf(settings.lastHost.takeIf { it.isNotEmpty() && !it.contains(':') } ?: "127.0.0.1")
+    var manualHost by mutableStateOf(settings.lastHost.takeIf { it.isNotEmpty() && !it.contains(':') } ?: "")
 
     var toolbarOpen by mutableStateOf(false)
     var toolbarX by mutableStateOf(settings.toolbarX)
@@ -184,221 +181,76 @@ interface ClientActions {
     fun settingsChanged()
 }
 
-/** The app's palette as the Material scheme, so dialogs, fields and switches match. */
-internal val Scheme = darkColorScheme(
-    background = Color(0xFF11111B),
-    onBackground = Color(0xFFCDD6F4),
-    surface = Color(0xFF1E1E2E),
-    onSurface = Color(0xFFCDD6F4),
-    surfaceVariant = Color(0xFF313244),
-    onSurfaceVariant = Color(0xFFA6ADC8)
-)
-
 @Composable
-fun ClientUi(state: ClientUiState, actions: ClientActions) {
-    // Surfaces here use colours outside the scheme, and contentColorFor() falls
-    // back to LocalContentColor for those: its default is black, which made
-    // every plain Text black on the dark screens. Provide the light one.
-    MaterialTheme(colorScheme = Scheme) {
-      CompositionLocalProvider(LocalContentColor provides Scheme.onSurface) {
-        Box(Modifier.fillMaxSize()) {
-            if (!state.connected) {
-                ConnectScreen(
-                    usbStatus = state.usbStatus,
-                    status = state.status,
-                    hosts = state.hosts,
-                    knownHosts = state.knownHosts,
-                    onForget = actions::forgetHost,
-                    onForgetLast = actions::forgetLastPinnedHost,
-                    manualHost = state.manualHost,
-                    onManualHostChange = { state.manualHost = it },
-                    onConnect = actions::connectHost,
-                    onConnectUsb = actions::connectUsb,
-                    onScan = actions::scanPairingCode,
-                    onSoundShare = actions::openSoundShare,
-                    onSettings = { state.settingsOpen = true }
+fun ClientUi(state: ClientUiState, actions: ClientActions) = AppTheme {
+    Box(Modifier.fillMaxSize()) {
+        if (!state.connected) HomeScreen(state, actions)
+        else {
+            if (state.showStats) StatsHud(state.status, state.metrics, Modifier.align(Alignment.TopStart))
+            if (state.role.role == Wire.ROLE_INPUT_PAD || state.macrosOpen) {
+                MacroGrid(
+                    state,
+                    actions,
+                    Modifier.align(Alignment.BottomCenter).fillMaxWidth().fillMaxHeight(if (state.role.hasVideo) 0.4f else 0.45f)
                 )
-            } else {
-                if (state.showStats) StatsHud(state.status, state.metrics, Modifier.align(Alignment.TopStart))
-                if (state.role.role == Wire.ROLE_INPUT_PAD || state.macrosOpen) {
-                    MacroGrid(
-                        state,
-                        actions,
-                        Modifier.align(Alignment.BottomCenter).fillMaxWidth().fillMaxHeight(if (state.role.hasVideo) 0.4f else 0.45f)
-                    )
-                }
-                // One opener strip, on the side the toolbar was last left on.
-                val onRight = state.toolbarX > LocalConfiguration.current.screenWidthDp.dp.value * LocalDensity.current.density / 2f
-                EdgeHandle(state, Modifier.align(if (onRight) Alignment.CenterEnd else Alignment.CenterStart), rightEdge = onRight)
-                if (state.toolbarOpen) Toolbar(state, actions, Modifier.align(Alignment.TopStart))
             }
-            if (state.chooserOpen) RoleChooser(state, actions)
+            // One opener strip, on the side the toolbar was last left on.
+            val onRight = state.toolbarX > LocalConfiguration.current.screenWidthDp.dp.value * LocalDensity.current.density / 2f
+            EdgeHandle(state, Modifier.align(if (onRight) Alignment.CenterEnd else Alignment.CenterStart), rightEdge = onRight)
+            if (state.toolbarOpen) Toolbar(state, actions, Modifier.align(Alignment.TopStart))
         }
-      }
+        if (state.chooserOpen) RoleChooser(state, actions)
     }
-}
-
-// ---- Connect ----------------------------------------------------------------
-
-@Composable
-fun ConnectScreen(
-    usbStatus: String,
-    status: String,
-    hosts: List<HostEntry>,
-    knownHosts: List<KnownHost>,
-    onForget: (KnownHost) -> Unit,
-    onForgetLast: () -> Unit,
-    manualHost: String,
-    onManualHostChange: (String) -> Unit,
-    onConnect: (HostEntry) -> Unit,
-    onConnectUsb: () -> Unit,
-    onScan: () -> Unit,
-    onSoundShare: () -> Unit,
-    onSettings: () -> Unit
-) {
-    var pendingForget by remember { mutableStateOf<KnownHost?>(null) }
-    var confirmForgetLast by remember { mutableStateOf(false) }
-    pendingForget?.let { k ->
-        ConfirmForgetDialog(
-            "Forget ${k.name}? You will need its PIN to pair with it again.",
-            onConfirm = { pendingForget = null; onForget(k) },
-            onDismiss = { pendingForget = null }
-        )
-    }
-    if (confirmForgetLast) {
-        ConfirmForgetDialog(
-            "Forget the PC this phone has saved for this address? You will need its PIN to pair again.",
-            onConfirm = { confirmForgetLast = false; onForgetLast() },
-            onDismiss = { confirmForgetLast = false }
-        )
-    }
-    Surface(Modifier.fillMaxSize(), color = Color(0xFF11111B)) {
-        // The padding sits inside each scrolling column: padding outside a scroll container
-        // clips the content 24dp short of the screen edge, unlike other apps.
-        Row(Modifier.fillMaxSize()) {
-            Column(
-                Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState()).padding(start = 24.dp, top = 24.dp, end = 12.dp, bottom = 24.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Text("DisplaySwarm", style = MaterialTheme.typography.headlineMedium)
-                Text(status, style = MaterialTheme.typography.bodyMedium, color = Color(0xFFA6ADC8))
-                // A reinstalled or different OS on the same PC has a new certificate: offer the way out.
-                if (status.contains("certificate changed")) {
-                    Button(onClick = { confirmForgetLast = true }) { Text("Forget this PC and pair again") }
-                }
-                Card(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("USB", style = MaterialTheme.typography.titleMedium)
-                        Text(usbStatus, style = MaterialTheme.typography.bodyMedium)
-                        Button(onClick = onConnectUsb) { Text("Connect over USB") }
-                    }
-                }
-                Card(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Manual address", style = MaterialTheme.typography.titleMedium)
-                        OutlinedTextField(
-                            value = manualHost,
-                            onValueChange = onManualHostChange,
-                            label = { Text("Host IP") },
-                            singleLine = true
-                        )
-                        Button(onClick = { onConnect(HostEntry(manualHost, manualHost.trim(), 9999, "manual")) }) { Text("Connect") }
-                    }
-                }
-                if (knownHosts.isNotEmpty()) {
-                    Card(Modifier.fillMaxWidth()) {
-                        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text("Saved PCs", style = MaterialTheme.typography.titleMedium)
-                            knownHosts.forEach { k ->
-                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                    Column(Modifier.weight(1f)) {
-                                        Text(k.name, style = MaterialTheme.typography.titleSmall)
-                                        Text("${k.host}:${k.port}", fontSize = 12.sp, color = Color(0xFFA6ADC8))
-                                    }
-                                    TextButton(onClick = { pendingForget = k }) { Text("Forget") }
-                                }
-                            }
-                        }
-                    }
-                }
-                Row {
-                    TextButton(onClick = onSettings) { Text("Settings") }
-                    TextButton(onClick = onSoundShare) { Text("Phone-to-phone sound") }
-                }
-            }
-            Column(Modifier.weight(1f).fillMaxHeight().padding(start = 12.dp, top = 24.dp, end = 24.dp, bottom = 24.dp)) {
-                Text("Wi-Fi hosts", style = MaterialTheme.typography.titleMedium)
-                FilledTonalButton(onClick = onScan, modifier = Modifier.padding(top = 8.dp)) { Text("Scan pairing code") }
-                if (hosts.isEmpty()) {
-                    Text("No hosts found yet.", color = Color(0xFF6C7086), modifier = Modifier.padding(top = 8.dp))
-                }
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
-                    items(hosts) { h ->
-                        Card(Modifier.fillMaxWidth().clickable { onConnect(h) }) {
-                            Column(Modifier.padding(12.dp)) {
-                                Text(h.name, style = MaterialTheme.typography.titleSmall)
-                                Text("${h.address}:${h.port} · ${h.source}", fontSize = 12.sp, color = Color(0xFFA6ADC8))
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ConfirmForgetDialog(message: String, onConfirm: () -> Unit, onDismiss: () -> Unit) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Forget this PC?") },
-        text = { Text(message) },
-        confirmButton = { TextButton(onClick = onConfirm) { Text("Forget") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
-    )
 }
 
 // ---- Role chooser -----------------------------------------------------------
 
+private fun roleIcon(role: Int) = when (role) {
+    Wire.ROLE_EXTEND -> Icons.Filled.AddToQueue
+    Wire.ROLE_MIRROR_WINDOW -> Icons.Filled.WebAsset
+    Wire.ROLE_PHONE_PRIMARY -> Icons.Filled.Smartphone
+    Wire.ROLE_TABLET -> Icons.Filled.Draw
+    Wire.ROLE_INPUT_PAD -> Icons.Filled.Mouse
+    Wire.ROLE_SOUND_ONLY -> Icons.Filled.Headphones
+    else -> Icons.Filled.Monitor
+}
+
 @Composable
 fun RoleChooser(state: ClientUiState, actions: ClientActions) {
-    val current = state.role.role
-    AlertDialog(
-        onDismissRequest = { state.chooserOpen = false; actions.dismissChooser() },
-        title = { Text(if (state.chooserFirst) "How should this device be used?" else "Change role") },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                RoleState.ALL_ROLES.forEach { r ->
-                    val selected = !state.chooserFirst && r == current
-                    FilledTonalButton(
-                        onClick = { state.chooserOpen = false; actions.requestRole(r) },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Column(Modifier.fillMaxWidth()) {
-                            Text(RoleState.label(r) + if (selected) "  (current)" else "")
-                            Text(RoleState.description(r), fontSize = 12.sp, color = Color(0xFFA6ADC8))
-                        }
+    val close = { state.chooserOpen = false; actions.dismissChooser() }
+    // Wider than a standard dialog: on a phone held sideways the choices would not fit one below the other.
+    Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(Modifier.padding(16.dp).widthIn(max = 720.dp), shape = MaterialTheme.shapes.large, color = Scheme.surfaceContainerLow) {
+            Column(Modifier.padding(20.dp)) {
+                Text(if (state.chooserFirst) "Use this device as\u2026" else "Change role", style = MaterialTheme.typography.titleLarge)
+                LazyVerticalGrid(
+                    GridCells.Adaptive(240.dp), Modifier.weight(1f, fill = false).padding(vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(RoleState.ALL_ROLES.size) { i ->
+                        val r = RoleState.ALL_ROLES[i]
+                        val current = !state.chooserFirst && r == state.role.role
+                        ActionTile(
+                            roleIcon(r), RoleState.label(r), RoleState.description(r), primary = current,
+                            trailing = { if (current) Icon(Icons.Filled.Check, "Current role") }
+                        ) { state.chooserOpen = false; actions.requestRole(r) }
                     }
                 }
-            }
-        },
-        confirmButton = {},
-        dismissButton = {
-            TextButton(onClick = { state.chooserOpen = false; actions.dismissChooser() }) {
-                Text(if (state.chooserFirst) "Keep Mirror" else "Cancel")
+                TextButton(onClick = close, modifier = Modifier.align(Alignment.End)) {
+                    Text(if (state.chooserFirst) "Keep Mirror" else "Cancel")
+                }
             }
         }
-    )
+    }
 }
 
 // ---- HUD --------------------------------------------------------------------
 
 @Composable
 fun StatsHud(status: String, metrics: String, modifier: Modifier = Modifier) {
-    Column(modifier.padding(12.dp).background(Color(0xAA1E1E2E), RoundedCornerShape(8.dp)).padding(8.dp)) {
+    Column(modifier.padding(12.dp).background(Overlay, RoundedCornerShape(12.dp)).padding(horizontal = 12.dp, vertical = 8.dp)) {
         Text(status, fontSize = 12.sp, color = Color.White)
-        if (metrics.isNotEmpty()) Text(metrics, fontSize = 11.sp, color = Color(0xFFA6ADC8))
+        if (metrics.isNotEmpty()) Text(metrics, fontSize = 11.sp, color = Scheme.onSurfaceVariant)
     }
 }
 
@@ -423,11 +275,22 @@ fun EdgeHandle(state: ClientUiState, modifier: Modifier = Modifier, rightEdge: B
 }
 
 @Composable
-private fun ToolButton(icon: ImageVector, label: String, checked: Boolean = false, onClick: () -> Unit) {
-    IconToggleButton(checked = checked, onCheckedChange = { onClick() }) {
-        Icon(icon, contentDescription = label, tint = if (checked) MaterialTheme.colorScheme.primary else Color.White)
-    }
+private fun ToolButton(icon: ImageVector, label: String, checked: Boolean = false, tint: Color = Scheme.onSurface, onClick: () -> Unit) {
+    // A little lower than the usual 48dp: with that, "Disconnect" fell off a phone held sideways.
+    Box(
+        Modifier.size(width = 48.dp, height = 44.dp).padding(2.dp).clip(RoundedCornerShape(12.dp))
+            .background(if (checked) Scheme.primaryContainer else Color.Transparent)
+            .toggleable(checked, role = Role.Switch) { onClick() },
+        contentAlignment = Alignment.Center
+    ) { Icon(icon, contentDescription = label, tint = if (checked) Scheme.onPrimaryContainer else tint) }
 }
+
+/** Something the toolbar does at once, in words. */
+@Composable
+private fun ToolText(text: String, color: Color, onClick: () -> Unit) = Box(
+    Modifier.size(width = 96.dp, height = 36.dp).clip(RoundedCornerShape(12.dp)).clickable(role = Role.Button, onClick = onClick),
+    contentAlignment = Alignment.Center
+) { Text(text, color = color, style = MaterialTheme.typography.labelLarge, maxLines = 1) }
 
 @Composable
 fun Toolbar(state: ClientUiState, actions: ClientActions, modifier: Modifier = Modifier) {
@@ -448,32 +311,35 @@ fun Toolbar(state: ClientUiState, actions: ClientActions, modifier: Modifier = M
         Surface(
             Modifier.offset { IntOffset(x.roundToInt(), y.roundToInt()) }.onSizeChanged { size = it }.padding(8.dp),
             shape = RoundedCornerShape(24.dp),
-            color = Color(0xE61E1E2E)
+            color = Scheme.surfaceContainerLow
         ) {
             Column(Modifier.padding(4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 // Grip: drag to put the toolbar anywhere on the screen; the spot is remembered.
                 // Outside the scrolling list so the two never fight over a vertical drag, and it
                 // follows the finger from the first touch instead of waiting out the touch slop.
-                Box(
-                    Modifier.size(width = 48.dp, height = 40.dp).pointerInput(Unit) {
-                        awaitEachGesture {
-                            val down = awaitFirstDown()
-                            down.consume()
-                            var pos = current
-                            drag(down.id) { change ->
-                                val d = change.positionChange()
-                                change.consume()
-                                pos = Offset((pos.x + d.x).coerceIn(0f, bounds.x), (pos.y + d.y).coerceIn(0f, bounds.y))
-                                state.toolbarX = pos.x
-                                state.toolbarY = pos.y
+                Row {
+                    Box(
+                        Modifier.size(width = 48.dp, height = 40.dp).pointerInput(Unit) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown()
+                                down.consume()
+                                var pos = current
+                                drag(down.id) { change ->
+                                    val d = change.positionChange()
+                                    change.consume()
+                                    pos = Offset((pos.x + d.x).coerceIn(0f, bounds.x), (pos.y + d.y).coerceIn(0f, bounds.y))
+                                    state.toolbarX = pos.x
+                                    state.toolbarY = pos.y
+                                }
+                                state.settings.toolbarX = state.toolbarX
+                                state.settings.toolbarY = state.toolbarY
                             }
-                            state.settings.toolbarX = state.toolbarX
-                            state.settings.toolbarY = state.toolbarY
-                        }
-                    },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(Icons.Filled.DragHandle, "Move toolbar", tint = Color(0xAAFFFFFF))
+                        },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Filled.DragHandle, "Move toolbar", tint = Scheme.onSurfaceVariant)
+                    }
+                    ToolButton(Icons.Filled.Close, "Close toolbar", tint = Scheme.onSurfaceVariant) { state.toolbarOpen = false }
                 }
                 Column(
                     Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
@@ -486,33 +352,46 @@ fun Toolbar(state: ClientUiState, actions: ClientActions, modifier: Modifier = M
     }
 }
 
+/** Two columns, so all of it fits the height of a phone held sideways: input, then picture and sound, then the session. */
 @Composable
 private fun ToolbarButtons(state: ClientUiState, actions: ClientActions) {
-    ToolButton(Icons.Filled.Close, "Close toolbar") { state.toolbarOpen = false }
-    ToolButton(Icons.Filled.Keyboard, "Keyboard") { actions.toggleKeyboard() }
-    ToolButton(Icons.Filled.Apps, "Shortcuts", state.shortcutsOpen) { state.shortcutsOpen = !state.shortcutsOpen }
-    ToolButton(Icons.Filled.Dashboard, "Macro pad", state.macrosOpen) { state.macrosOpen = !state.macrosOpen }
-    if (state.touchMode == TouchMode.TOUCHPAD) {
-        ToolButton(Icons.Filled.Mouse, "Touchpad mode (tap for direct)", true) { actions.setTouchMode(TouchMode.DIRECT) }
-    } else {
-        ToolButton(Icons.Filled.TouchApp, "Direct mode (tap for touchpad)") { actions.setTouchMode(TouchMode.TOUCHPAD) }
+    Row {
+        ToolButton(Icons.Filled.Keyboard, "Keyboard") { actions.toggleKeyboard() }
+        ToolButton(Icons.Filled.Apps, "Shortcuts", state.shortcutsOpen) { state.shortcutsOpen = !state.shortcutsOpen }
     }
-    ToolButton(Icons.Filled.OpenInFull, "Two-finger zoom", state.zoomEnabled) { actions.setZoomEnabled(!state.zoomEnabled) }
-    if (state.zoomed) ToolButton(Icons.Filled.FitScreen, "Reset zoom") { actions.resetZoom() }
-    ToolButton(
-        if (state.rotationLock) Icons.Filled.ScreenLockRotation else Icons.Filled.ScreenRotation,
-        "Rotation lock", state.rotationLock
-    ) { actions.setRotationLock(!state.rotationLock) }
-    ToolButton(if (state.audioOut) Icons.Filled.VolumeUp else Icons.Filled.VolumeOff, "Audio", state.audioOut) {
-        actions.setAudio(!state.audioOut)
+    Row {
+        ToolButton(Icons.Filled.Dashboard, "Macro pad", state.macrosOpen) { state.macrosOpen = !state.macrosOpen }
+        if (state.touchMode == TouchMode.TOUCHPAD) {
+            ToolButton(Icons.Filled.Mouse, "Touchpad mode (tap for direct)", true) { actions.setTouchMode(TouchMode.DIRECT) }
+        } else {
+            ToolButton(Icons.Filled.TouchApp, "Direct mode (tap for touchpad)") { actions.setTouchMode(TouchMode.TOUCHPAD) }
+        }
     }
-    ToolButton(if (state.mic) Icons.Filled.Mic else Icons.Filled.MicOff, "Microphone", state.mic) {
-        actions.setMic(!state.mic)
+    ToolDivider()
+    Row {
+        ToolButton(Icons.Filled.OpenInFull, "Two-finger zoom", state.zoomEnabled) { actions.setZoomEnabled(!state.zoomEnabled) }
+        ToolButton(
+            if (state.rotationLock) Icons.Filled.ScreenLockRotation else Icons.Filled.ScreenRotation,
+            "Rotation lock", state.rotationLock
+        ) { actions.setRotationLock(!state.rotationLock) }
     }
-    ToolButton(Icons.Filled.SwapHoriz, "Role") { state.chooserFirst = false; state.chooserOpen = true }
-    ToolButton(Icons.Filled.Settings, "Settings") { state.settingsOpen = true }
-    ToolButton(Icons.Filled.PowerSettingsNew, "Disconnect") { actions.disconnect() }
+    Row {
+        ToolButton(if (state.audioOut) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff, "Audio", state.audioOut) {
+            actions.setAudio(!state.audioOut)
+        }
+        ToolButton(if (state.mic) Icons.Filled.Mic else Icons.Filled.MicOff, "Microphone", state.mic) { actions.setMic(!state.mic) }
+    }
+    if (state.zoomed) ToolText("Reset zoom", Scheme.primary) { actions.resetZoom() }
+    ToolDivider()
+    Row {
+        ToolButton(Icons.Filled.SwapHoriz, "Role") { state.chooserFirst = false; state.chooserOpen = true }
+        ToolButton(Icons.Filled.Settings, "Settings") { state.settingsOpen = true }
+    }
+    ToolText("Disconnect", Scheme.error) { actions.disconnect() }
 }
+
+@Composable
+private fun ToolDivider() = Box(Modifier.padding(vertical = 2.dp).size(width = 72.dp, height = 1.dp).background(Scheme.outlineVariant))
 
 // ---- Shortcut bar -----------------------------------------------------------
 
@@ -528,10 +407,10 @@ internal val SHORTCUT_KEYS = listOf(
 @Composable
 fun MacroGrid(state: ClientUiState, actions: ClientActions, modifier: Modifier = Modifier) {
     var editing by remember { mutableStateOf<Int?>(null) }
-    Surface(modifier, color = Color(0xCC181825)) {
+    Surface(modifier, color = Overlay, shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)) {
         LazyVerticalGrid(
             columns = GridCells.Adaptive(96.dp),
-            contentPadding = androidx.compose.foundation.layout.PaddingValues(8.dp),
+            contentPadding = PaddingValues(12.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -540,7 +419,8 @@ fun MacroGrid(state: ClientUiState, actions: ClientActions, modifier: Modifier =
                 Box(
                     Modifier
                         .height(64.dp)
-                        .background(Color(0xFF313244), RoundedCornerShape(12.dp))
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Scheme.secondaryContainer)
                         .combinedClickable(
                             onClick = { actions.sendMessages(m.messages()) },
                             onLongClick = { editing = i }
@@ -550,10 +430,10 @@ fun MacroGrid(state: ClientUiState, actions: ClientActions, modifier: Modifier =
             }
             item {
                 Box(
-                    Modifier.height(64.dp).background(Color(0xFF232334), RoundedCornerShape(12.dp))
+                    Modifier.height(64.dp).clip(RoundedCornerShape(14.dp)).border(1.dp, Scheme.outlineVariant, RoundedCornerShape(14.dp))
                         .clickable { editing = state.macros.size },
                     contentAlignment = Alignment.Center
-                ) { Text("+ Add") }
+                ) { Text("+ Add", color = Scheme.primary) }
             }
         }
     }
@@ -607,31 +487,3 @@ private fun MacroEditor(initial: Macro?, onSave: (Macro) -> Unit, onDelete: (() 
         }
     )
 }
-
-// ---- Settings ---------------------------------------------------------------
-
-@Composable
-private fun SwitchRow(label: String, checked: Boolean, hint: String? = null, onChange: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text(label)
-            if (hint != null) Text(hint, fontSize = 12.sp, color = Color(0xFFA6ADC8))
-        }
-        Switch(checked = checked, onCheckedChange = onChange)
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun ChoiceRow(label: String, value: PenButtonAction, onChange: (PenButtonAction) -> Unit) {
-    Column(Modifier.padding(vertical = 4.dp)) {
-        Text(label)
-        // Wraps: four chips did not fit on a phone in portrait and "Eraser" ran off the screen.
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            PenButtonAction.entries.forEach {
-                FilterChip(selected = it == value, onClick = { onChange(it) }, label = { Text(it.label) })
-            }
-        }
-    }
-}
-

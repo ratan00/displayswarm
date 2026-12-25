@@ -35,7 +35,7 @@
             android:exported="false"
             android:launchMode="singleTop"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden"
-            android:label="Phone-to-phone sound"
+            android:label="Music and sound"
             android:theme="@style/Theme.DisplaySwarm.Settings" />
         <activity
             android:name=".MainActivity"

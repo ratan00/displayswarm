@@ -3,8 +3,6 @@ package com.displayswarm.client
 import android.util.Log
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,19 +10,26 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Radio
 import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.RepeatOne
 import androidx.compose.material.icons.filled.Shuffle
@@ -32,7 +37,6 @@ import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledIconButton
@@ -57,6 +61,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
@@ -112,10 +118,9 @@ class MusicSearch(private val scope: CoroutineScope) {
 }
 
 @Composable
-private fun Line(text: String, bright: Boolean = false) = Text(
+private fun Line(text: String) = Text(
     text, maxLines = 1, overflow = TextOverflow.Ellipsis,
-    style = if (bright) MaterialTheme.typography.bodyLarge else MaterialTheme.typography.bodySmall,
-    color = if (bright) Scheme.onSurface else Scheme.onSurfaceVariant
+    style = MaterialTheme.typography.bodySmall, color = Scheme.onSurfaceVariant
 )
 
 /** What can be done with a track, given to every list. */
@@ -199,9 +204,9 @@ fun AddToPlaylistDialog(actions: TrackActions) {
 @Composable
 fun MusicBrowser(search: MusicSearch, current: Track?, actions: TrackActions, onFiles: () -> Unit) {
     var mine by rememberSaveable { mutableStateOf(false) }
-    Card(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Music", style = MaterialTheme.typography.titleMedium)
+    Panel {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            SectionTitle("Find music")
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 MusicCatalog.entries.forEach { c ->
                     FilterChip(selected = !mine && c == search.catalog, onClick = { mine = false; search.choose(c) }, label = { Text(c.label) })
@@ -224,6 +229,20 @@ fun MusicBrowser(search: MusicSearch, current: Track?, actions: TrackActions, on
     }
 }
 
+private fun count(n: Int) = if (n == 1) "1 track" else "$n tracks"
+
+@Composable
+private fun ListEntry(icon: ImageVector, title: String, detail: String, onClick: () -> Unit) = Row(
+    Modifier.fillMaxWidth().clip(MaterialTheme.shapes.medium).clickable(onClick = onClick).padding(vertical = 6.dp),
+    horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically
+) {
+    IconTile(icon)
+    Column(Modifier.weight(1f)) {
+        Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Line(detail)
+    }
+}
+
 @Composable
 private fun MyMusic(current: Track?, actions: TrackActions, onFiles: () -> Unit) {
     val library by actions.library.state.collectAsState()
@@ -232,9 +251,9 @@ private fun MyMusic(current: Track?, actions: TrackActions, onFiles: () -> Unit)
     val name = open
     val list = if (name == "") library.favourites else library.playlists.find { it.name == name }?.tracks
     if (name == null || list == null) {
-        TextButton(onClick = { open = "" }) { Text("Favourites (${library.favourites.size})") }
-        library.playlists.forEach { p -> TextButton(onClick = { open = p.name }) { Text("${p.name} (${p.tracks.size})") } }
-        TextButton(onClick = onFiles) { Text("Files on this phone\u2026") }
+        ListEntry(Icons.Filled.Favorite, "Favourites", count(library.favourites.size)) { open = "" }
+        library.playlists.forEach { p -> ListEntry(Icons.AutoMirrored.Filled.QueueMusic, p.name, count(p.tracks.size)) { open = p.name } }
+        ListEntry(Icons.Filled.FolderOpen, "Files on this phone", "Choose what to play", onFiles)
         return
     }
     var deleting by remember { mutableStateOf(false) }
@@ -292,13 +311,14 @@ private fun SeekBar(now: NowPlaying, player: MusicPlayer?) {
 }
 
 @Composable
-fun NowPlayingBar(now: NowPlaying, player: MusicPlayer?, actions: TrackActions) {
+fun NowPlayingBar(now: NowPlaying, player: MusicPlayer?, actions: TrackActions, onStop: () -> Unit) {
     val library by actions.library.state.collectAsState()
-    Card(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+    Panel {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                IconTile(if (now.track.live) Icons.Filled.Radio else Icons.Filled.MusicNote, Scheme.primaryContainer, Scheme.onPrimaryContainer, Modifier.size(64.dp))
                 Column(Modifier.weight(1f)) {
-                    Line(now.track.title, bright = true)
+                    Text(now.track.title, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
                     Line(now.error ?: if (now.loading) "Loading\u2026" else now.track.artist)
                 }
                 val fav = library.isFavourite(now.track)
@@ -310,7 +330,7 @@ fun NowPlayingBar(now: NowPlaying, player: MusicPlayer?, actions: TrackActions) 
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = { player?.shuffleRest() }, enabled = now.queue.size - now.index > 2) { Icon(Icons.Filled.Shuffle, "Shuffle what comes next") }
                 IconButton(onClick = { player?.skip(-1) }, enabled = now.hasPrevious) { Icon(Icons.Filled.SkipPrevious, "Previous") }
-                FilledIconButton(onClick = { player?.setPlaying(!now.playing) }) {
+                FilledIconButton(onClick = { player?.setPlaying(!now.playing) }, modifier = Modifier.size(56.dp)) {
                     if (now.playing) Icon(Icons.Filled.Pause, "Pause") else Icon(Icons.Filled.PlayArrow, "Play")
                 }
                 IconButton(onClick = { player?.skip(1) }, enabled = now.hasNext) { Icon(Icons.Filled.SkipNext, "Next") }
@@ -322,9 +342,13 @@ fun NowPlayingBar(now: NowPlaying, player: MusicPlayer?, actions: TrackActions) 
                     )
                 }
             }
-            TextButton(onClick = { player?.setMuted(!now.muted) }) {
-                Icon(if (now.muted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp, null)
-                Text(if (now.muted) "Silent here" else "Playing here too", Modifier.padding(start = 8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { player?.setMuted(!now.muted) }) {
+                    Icon(if (now.muted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp, null)
+                    Text(if (now.muted) "Silent on this phone" else "Heard on this phone", Modifier.padding(start = 8.dp))
+                }
+                Spacer(Modifier.weight(1f))
+                TextButton(onClick = onStop) { Text("Stop") }
             }
         }
     }
@@ -336,10 +360,10 @@ fun QueueCard(now: NowPlaying, player: MusicPlayer?, actions: TrackActions) {
     val rest = now.queue.drop(now.index + 1)
     if (rest.isEmpty()) return
     var limit by remember { mutableIntStateOf(SHORT) }
-    Card(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp)) {
+    Panel {
+        Column {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Up next (${rest.size})", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                SectionTitle("Up next (${rest.size})", Modifier.weight(1f))
                 TextButton(onClick = { actions.adding = now.queue }) { Text("Save queue") }
             }
             rest.take(limit).forEachIndexed { i, t ->

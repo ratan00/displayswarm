@@ -18,9 +18,9 @@
         android:id="@+id/txtNoVideoHint"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:background="#11111B"
+        android:background="@color/vm_bg"
         android:gravity="center"
-        android:textColor="#6C7086"
+        android:textColor="@color/vm_text_muted"
         android:textSize="18sp"
         android:visibility="gone" />
 

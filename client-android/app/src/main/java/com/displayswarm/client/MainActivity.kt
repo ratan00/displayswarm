@@ -79,7 +79,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, ClientActions 
      */
     var hostConnector: ((HostEntry) -> Boolean)? = null
 
-    /** Replaces the "Wi-Fi hosts" list on the connect screen. Safe from any thread. */
+    /** Replaces the PCs found on the network, for the first screen. Safe from any thread. */
     fun setWifiHosts(hosts: List<HostEntry>) {
         runOnUiThread { ui.updateHosts(hosts) }
     }
@@ -334,7 +334,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, ClientActions 
             lastTarget = null
             connectUsbAoa(null)
         } else {
-            ui.status = "No USB cable with the host detected"
+            ui.status = "No USB cable to the PC found. Plug it in and try again."
         }
     }
 
@@ -502,11 +502,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, ClientActions 
     }
 
     private fun refreshUsbStatus() {
-        ui.usbStatus = if (aoaManager?.findConnectedAccessory() != null) {
-            "Cable connected to the host"
-        } else {
-            "No cable detected. Plug the phone into the PC."
-        }
+        ui.usbReady = aoaManager?.findConnectedAccessory() != null
     }
 
     private fun initAoaManager() {

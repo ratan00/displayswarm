@@ -1,11 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- The app palette, the same as the Compose scheme in ClientUi.kt. -->
-    <color name="vm_bg">#11111B</color>
-    <color name="vm_surface">#1E1E2E</color>
-    <color name="vm_surface_variant">#313244</color>
-    <color name="vm_text">#CDD6F4</color>
-    <color name="vm_text_muted">#A6ADC8</color>
-    <color name="vm_accent">#B4BEFE</color>
+    <!-- The app palette, the same as the Compose scheme in Theme.kt. -->
+    <color name="vm_bg">#0E1116</color>
+    <color name="vm_surface">#1A2029</color>
+    <color name="vm_surface_high">#212833</color>
+    <color name="vm_surface_variant">#2B3A50</color>
+    <color name="vm_text">#E8ECF2</color>
+    <color name="vm_text_muted">#A8B2C0</color>
+    <color name="vm_accent">#8AB8FF</color>
+    <color name="vm_on_accent">#06264F</color>
+    <color name="vm_accent_container">#1D4A86</color>
+    <color name="vm_on_accent_container">#DCE9FF</color>
+    <color name="vm_outline">#2E3744</color>
+    <color name="vm_overlay">#EB141920</color>
     <color name="ic_launcher_background">#1C71D8</color>
 </resources>

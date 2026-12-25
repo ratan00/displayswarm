@@ -58,7 +58,7 @@ object AudioSettings {
  */
 class AudioPlayer(
     private val context: Context,
-    /** Sound from another phone: the "Host audio on this phone" switch is about the PC and does not apply. */
+    /** Sound from another phone: the "Play the PC's sound here" switch is about the PC and does not apply. */
     private val always: Boolean = false,
 ) : PhoneService {
     override val name = "audio-player"

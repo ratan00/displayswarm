@@ -14,7 +14,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -22,8 +25,14 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Headphones
+import androidx.compose.material.icons.filled.Podcasts
+import androidx.compose.material.icons.filled.QrCode2
+import androidx.compose.material.icons.filled.QrCodeScanner
+import androidx.compose.material.icons.filled.WifiOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -34,9 +43,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
 import com.google.zxing.BarcodeFormat
@@ -115,7 +127,7 @@ class SoundShareActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            MaterialTheme(colorScheme = Scheme) {
+            AppTheme {
                 val state by SoundShareService.state.collectAsState()
                 Screen(state)
             }
@@ -169,93 +181,119 @@ class SoundShareActivity : AppCompatActivity() {
     }
 
     @Composable
-    private fun Screen(state: SoundShareState) {
-        Surface(Modifier.fillMaxSize(), color = Scheme.background) {
-            Column(
-                Modifier.fillMaxSize().verticalScroll(rememberScrollState()).safeDrawingPadding().padding(24.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Text("Phone-to-phone sound", style = MaterialTheme.typography.headlineMedium)
-                when (state) {
-                    is SoundShareState.Idle -> Idle(state.message)
-                    is SoundShareState.Sharing -> Sharing(state)
-                    is SoundShareState.Listening -> Listening(state)
+    private fun Screen(state: SoundShareState) = Surface(Modifier.fillMaxSize(), color = Scheme.background) {
+        BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
+            val music = (state as? SoundShareState.Sharing)?.music
+            // Held sideways, what plays stays in view beside the search.
+            val split = maxWidth >= 720.dp && music != null
+            Column(Modifier.fillMaxSize()) {
+                Row(Modifier.padding(horizontal = 8.dp, vertical = 8.dp)) { BackBar("Music and sound") { finish() } }
+                if (split) Row(Modifier.weight(1f)) {
+                    Pane(Modifier.weight(1f)) { Playing(state, music) }
+                    Pane(Modifier.weight(1f)) { Browser(music.track) }
+                } else Pane(Modifier.weight(1f)) {
+                    when (state) {
+                        is SoundShareState.Idle -> Idle(state.message)
+                        is SoundShareState.Sharing -> if (music != null) {
+                            Playing(state, music)
+                            Browser(music.track)
+                        } else Capturing(state)
+                        is SoundShareState.Listening -> Listening(state)
+                    }
                 }
-                TextButton(onClick = { finish() }) { Text("Back") }
-                AddToPlaylistDialog(actions)
             }
+            AddToPlaylistDialog(actions)
         }
     }
 
     @Composable
-    private fun Muted(text: String) = Text(text, style = MaterialTheme.typography.bodyMedium, color = Scheme.onSurfaceVariant)
+    private fun Pane(modifier: Modifier, content: @Composable ColumnScope.() -> Unit) = Column(
+        modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 32.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp), content = content
+    )
 
     @Composable
     private fun Idle(message: String?) {
-        (problem ?: message)?.let { Text(it, color = Scheme.primary) }
-        Muted("Both phones need DisplaySwarm and the same Wi-Fi, or one connects to the other's hotspot. No PC is involved.")
+        (problem ?: message)?.let {
+            Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium, color = Scheme.secondaryContainer) { Text(it, Modifier.padding(16.dp)) }
+        }
+        ActionTile(Icons.Filled.QrCodeScanner, "Listen to another phone", "Scan the code it shows to hear what it plays", primary = true, onClick = ::scan)
         Browser(null)
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Share the sound of other apps", style = MaterialTheme.typography.titleMedium)
-                if (SoundShareService.canShare) {
-                    Muted("Music, videos and games playing here are also heard on the other phone. Android asks to record the screen; only the sound is used. Calls are never shared, and some apps do not allow their sound to be captured.")
-                    Button(onClick = ::share) { Text("Share sound") }
-                } else {
-                    Muted("Sharing needs Android 10 or newer. This phone can still listen.")
-                }
-            }
-        }
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Listen to another phone", style = MaterialTheme.typography.titleMedium)
-                Muted("Start music or tap Share sound on the other phone, then scan the code it shows.")
-                Button(onClick = ::scan) { Text("Scan code") }
-            }
-        }
+        SectionTitle("Other apps")
+        ActionTile(
+            Icons.Filled.Podcasts, "Share another app's sound",
+            if (SoundShareService.canShare) "Android asks to record the screen; only the sound is used" else "Needs Android 10 or newer",
+            enabled = SoundShareService.canShare, onClick = ::share
+        )
+        Muted("Both phones need DisplaySwarm and the same Wi-Fi, or one connects to the other's hotspot. Calls are never shared, and some apps do not allow their sound to be captured.")
     }
 
+    private fun stop() = SoundShareService.stop(this)
+
+    private fun listeners(n: Int) = when (n) {
+        0 -> "Nobody is listening yet"
+        1 -> "1 phone is listening"
+        else -> "$n phones are listening"
+    }
+
+    /** The app's own music; the code for others is a tap away, so the music has the room. */
     @Composable
-    private fun Sharing(state: SoundShareState.Sharing) {
-        state.music?.let {
-            NowPlayingBar(it, SoundShareService.controls, actions)
-            QueueCard(it, SoundShareService.controls, actions)
-            Browser(it.track)
-        }
+    private fun Playing(state: SoundShareState.Sharing, music: NowPlaying) {
+        var showing by remember { mutableStateOf(false) }
+        NowPlayingBar(music, SoundShareService.controls, actions, ::stop)
         val link = state.code
-        if (link == null) {
-            Muted("Playing on this phone only. For others to listen, connect both phones to the same Wi-Fi, or turn on this phone's hotspot.")
-            Button(onClick = { SoundShareService.shareMusic() }) { Text("Let other phones listen") }
-            TextButton(onClick = { SoundShareService.stop(this) }) { Text("Stop music") }
-            return
-        }
-        Text(
-            when (state.listeners) {
-                0 -> "Waiting for a phone to scan this code"
-                1 -> "1 phone is listening"
-                else -> "${state.listeners} phones are listening"
+        if (link != null) ActionTile(Icons.Filled.QrCode2, "Listen together", listeners(state.listeners) + ". Tap to show the code") { showing = true }
+        else ActionTile(Icons.Filled.WifiOff, "Only on this phone", "For others to listen, join the same Wi-Fi or turn on the hotspot, then tap here") { SoundShareService.shareMusic() }
+        QueueCard(music, SoundShareService.controls, actions)
+        if (showing && link != null) AlertDialog(
+            onDismissRequest = { showing = false },
+            title = { Text("Listen together") },
+            text = {
+                Column(
+                    Modifier.verticalScroll(rememberScrollState()).fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(12.dp), horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Code(link)
+                    Text(listeners(state.listeners))
+                    Muted(HOW, textAlign = TextAlign.Center)
+                }
             },
-            style = MaterialTheme.typography.titleMedium
+            confirmButton = { TextButton(onClick = { showing = false }) { Text("Done") } }
         )
-        val code = remember(link) {
-            BarcodeEncoder().encodeBitmap(link, BarcodeFormat.QR_CODE, 512, 512).asImageBitmap()
+    }
+
+    /** The sound of other apps: here the code is the point. */
+    @Composable
+    private fun Capturing(state: SoundShareState.Sharing) {
+        val link = state.code ?: return
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(listeners(state.listeners), style = MaterialTheme.typography.titleLarge)
+            Code(link)
+            Muted(HOW, textAlign = TextAlign.Center)
+            Button(onClick = ::stop) { Text("Stop sharing") }
         }
-        Image(code, "Code for the other phone to scan", Modifier.size(280.dp), filterQuality = FilterQuality.None)
-        Muted("On the other phone: DisplaySwarm > Phone-to-phone sound > Scan code. Up to ${SoundSender.MAX_LISTENERS} phones can listen. Anyone who scans this code hears this phone until you stop; the next share gets a new code.")
-        Button(onClick = { SoundShareService.stop(this) }) { Text(if (state.music != null) "Stop music" else "Stop sharing") }
     }
 
     @Composable
-    private fun Listening(state: SoundShareState.Listening) {
-        Text(
-            if (state.connected) "Connected to ${state.name}" else "Looking for ${state.name}\u2026",
-            style = MaterialTheme.typography.titleMedium
-        )
-        Muted("What plays there is heard here, also with the screen off. Use the volume keys to set how loud.")
-        Button(onClick = { SoundShareService.stop(this) }) { Text("Stop listening") }
+    private fun Code(link: String) {
+        val code = remember(link) { BarcodeEncoder().encodeBitmap(link, BarcodeFormat.QR_CODE, 512, 512).asImageBitmap() }
+        Image(code, "Code for the other phone to scan", Modifier.size(240.dp).clip(MaterialTheme.shapes.medium), filterQuality = FilterQuality.None)
+    }
+
+    @Composable
+    private fun Listening(state: SoundShareState.Listening) = Panel {
+        Column(Modifier.fillMaxWidth().padding(vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            IconTile(Icons.Filled.Headphones, Scheme.primaryContainer, Scheme.onPrimaryContainer, Modifier.size(88.dp))
+            Text(if (state.connected) "Listening to ${state.name}" else "Looking for ${state.name}\u2026", style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
+            Muted("It keeps playing with the screen off. The volume keys set how loud.", textAlign = TextAlign.Center)
+            Button(onClick = ::stop) { Text("Stop listening") }
+        }
     }
 
     companion object {
+        private val HOW = "On the other phone: DisplaySwarm > Music and sound > Listen to another phone. Up to ${SoundSender.MAX_LISTENERS} can listen. " +
+            "Anyone who scans this code hears this phone until you stop."
+
         const val EXTRA_LINK = "link"
     }
 }
