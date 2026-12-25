@@ -31,8 +31,8 @@ sealed interface SoundShareState {
     data class Idle(val message: String? = null) : SoundShareState
     /** [music] is what the app itself plays, or null when it shares the sound of other apps. */
     /** Without a [code] (no network to share on) music plays on this phone alone. */
-    data class Sharing(val code: String?, val listeners: Int = 0, val music: NowPlaying? = null) : SoundShareState
-    data class Listening(val name: String, val connected: Boolean = false) : SoundShareState
+    data class Sharing(val code: String?, val listeners: Int = 0, val music: NowPlaying? = null, val sync: SyncStatus = SyncStatus()) : SoundShareState
+    data class Listening(val name: String, val connected: Boolean = false, val sync: SyncStatus = SyncStatus()) : SoundShareState
 }
 
 /**
@@ -46,11 +46,22 @@ class SoundShareService : Service() {
     /** One run, sharing or listening. */
     private interface Run {
         fun close()
+
+        /** The user's choice whether the phones keep in step. Main thread. */
+        fun setSync(on: Boolean)
+
+        /** Measures everything anew. Main thread. */
+        fun resync()
     }
 
     private val main = Handler(Looper.getMainLooper())
     private val locks by lazy { StreamLocks(this, "sound") }
     private var run: Run? = null
+        set(v) {
+            field = v
+            current = v
+        }
+    private val settings by lazy { AppSettings.from(this) }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -209,6 +220,10 @@ class SoundShareService : Service() {
             }
         }
 
+        override fun setSync(on: Boolean) = broadcast.setSync(on)
+
+        override fun resync() = broadcast.resync()
+
         override fun close() {
             running = false
             // Ends a blocked read; released only once the thread cannot be inside one.
@@ -222,9 +237,18 @@ class SoundShareService : Service() {
     }
 
     /** Opens the sending half for [r] and keeps the number of listeners in the state. */
-    private fun broadcast(r: Run) = SoundBroadcast { n ->
+    private fun broadcast(
+        r: Run, own: () -> SyncReport? = { null }, onSync: (SyncStatus) -> Unit = {}, onListeners: (Int) -> Unit = {}
+    ) = SoundBroadcast(own, { s ->
+        onSync(s)
+        update(r) { if (it is SoundShareState.Sharing) it.copy(sync = s.rounded()) else it }
+    }) { n ->
+        onListeners(n)
         update(r) { if (it is SoundShareState.Sharing) it.copy(listeners = n) else it }
-    }
+    }.also { it.setSync(settings.soundSync) }
+
+    /** To what the screen shows, so that it is not drawn again for microseconds. */
+    private fun SyncStatus.rounded() = copy(worstErrorUs = worstErrorUs?.let { it / 1000 * 1000 }, latencyUs = latencyUs?.let { it / 10_000 * 10_000 })
 
     // -- the app's own music --------------------------------------------------------
 
@@ -252,13 +276,66 @@ class SoundShareService : Service() {
         private var broadcast: SoundBroadcast? = null
         private val session = MusicSession(this@SoundShareService, { controls }, ::stopSelf)
         private var shown: NowPlaying? = null
-        val player: MusicPlayer = MusicPlayer(this@SoundShareService, { broadcast?.send(it) }, ::onChange)
+        val player: MusicPlayer = MusicPlayer(this@SoundShareService, ::send, ::onChange)
+
+        /** Plays the music here in step with the listeners, instead of the player itself. */
+        @Volatile
+        private var inStep: AudioPlayer? = null
+        private var joined = false
+
+        private fun send(pcm: ShortArray, ptsUs: Long) {
+            broadcast?.send(pcm, ptsUs)
+            inStep?.play(pcm.copyOf(), ptsUs)
+        }
+
+        /**
+         * From the first listener on, and not back when the last one leaves: each change is a
+         * short gap, and a listener on a poor network comes and goes.
+         */
+        private fun chooseOutput() {
+            val want = joined && settings.soundSync
+            if (want == (inStep != null)) return
+            if (want) {
+                val clock = ClockSync().apply { addSample(0, 0, 0, 0) } // the stamps are this phone's own
+                val p = AudioPlayer(this@SoundShareService, always = true)
+                p.muted = player.muted
+                p.onSessionStart(PhoneServiceContext(applicationContext, Wire.FEATURE_AUDIO_OUT, send = {}, clock = clock))
+                p.onMessage(Wire.Message.AudioSync(SyncGroup.START_US))
+                player.elsewhere = true
+                inStep = p
+            } else {
+                val p = inStep
+                inStep = null
+                p?.onSessionEnd()
+                player.elsewhere = false
+            }
+        }
+
+        override fun setSync(on: Boolean) {
+            broadcast?.setSync(on)
+            chooseOutput()
+        }
+
+        override fun resync() {
+            inStep?.resync()
+            broadcast?.resync()
+        }
 
         /** Lets other phones listen, if there is a network to do it on; the music does not depend on it. */
         fun share() {
             if (broadcast != null) return
             try {
-                val b = broadcast(this)
+                val b = broadcast(this, own = { inStep?.report ?: SyncReport(null, null) }, onSync = { s ->
+                    // Alone again, this phone carries on with the delay it has.
+                    if (s.delayUs > 0) inStep?.onMessage(Wire.Message.AudioSync(s.delayUs))
+                }) { n ->
+                    if (n > 0) main.post {
+                        if (run === this) {
+                            joined = true
+                            chooseOutput()
+                        }
+                    }
+                }
                 b.start()
                 broadcast = b
                 update(this) { if (it is SoundShareState.Sharing) it.copy(code = b.link.toUri()) else it }
@@ -268,6 +345,7 @@ class SoundShareService : Service() {
         }
 
         private fun onChange(now: NowPlaying) {
+            inStep?.muted = now.muted
             update(this) { if (it is SoundShareState.Sharing) it.copy(music = now) else it }
             session.update(now, player.positionMs)
             // The notification shows less than the state holds; Android drops updates that come too fast.
@@ -282,6 +360,7 @@ class SoundShareService : Service() {
             controls = null
             shareAgain = null
             player.close()
+            inStep?.onSessionEnd()
             session.close()
             broadcast?.close()
         }
@@ -311,11 +390,38 @@ class SoundShareService : Service() {
 
     private inner class Listening(private val link: SoundLink) : Run {
         private val player = AudioPlayer(this@SoundShareService, always = true)
-        private val receiver = SoundReceiver(link, player::onMessage, ::onState)
+        private val clock = ClockSync()
+        @Volatile
+        private var syncOn = settings.soundSync
+        private var delayUs = 0L
+        private val receiver = SoundReceiver(link, player::onMessage, ::onState, clock = clock, measured = { player.report }, onSync = ::onSync)
 
         fun start() {
-            player.onSessionStart(PhoneServiceContext(applicationContext, Wire.FEATURE_AUDIO_OUT, send = {}))
+            player.onSessionStart(PhoneServiceContext(applicationContext, Wire.FEATURE_AUDIO_OUT, send = {}, clock = clock))
             receiver.start()
+        }
+
+        @Synchronized
+        private fun onSync(delay: Long, anew: Boolean) {
+            val use = if (syncOn) delay else 0
+            if (use != delayUs) {
+                delayUs = use
+                player.onMessage(Wire.Message.AudioSync(use))
+            }
+            if (anew) player.resync()
+            val r = player.report
+            val s = SyncStatus(use, r.errorUs?.let { kotlin.math.abs(it) }, r.latencyUs).rounded()
+            update(this) { if (it is SoundShareState.Listening) it.copy(sync = s) else it }
+        }
+
+        /** Here it is about this phone alone; it hears of the delay again within half a second. */
+        override fun setSync(on: Boolean) {
+            syncOn = on
+        }
+
+        override fun resync() {
+            receiver.resync()
+            player.resync()
         }
 
         private fun onState(s: SoundReceiver.State) = when (s) {
@@ -377,6 +483,18 @@ class SoundShareService : Service() {
         @androidx.annotation.VisibleForTesting
         internal val mutableState = MutableStateFlow<SoundShareState>(SoundShareState.Idle())
         val state: StateFlow<SoundShareState> = mutableState
+
+        /** Whatever is running. Main thread. */
+        private var current: Run? = null
+
+        /** Whether the phones keep in step: on the sharing phone for all, on a listening one for itself. */
+        fun setSync(context: Context, on: Boolean) {
+            AppSettings.from(context).soundSync = on
+            current?.setSync(on)
+        }
+
+        /** Measures everything anew: from the sharing phone on all of them, from a listening one on it alone. */
+        fun resync() { current?.resync() }
 
         /** Capturing other apps' sound came with Android 10; encoding it needs the native library. */
         val canShare get() = Build.VERSION.SDK_INT >= 29 && OpusNative.available

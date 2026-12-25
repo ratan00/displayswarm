@@ -44,13 +44,13 @@ data class NowPlaying(
 
 /**
  * Plays [Track]s with Media3 and hands a copy of the decoded sound to [send], in
- * even 20 ms pieces of 48 kHz stereo. The sound is the app's own, so unlike
+ * even 20 ms pieces of 48 kHz stereo with the time they are due. The sound is the app's own, so unlike
  * capturing other apps this needs no permission. Main thread only, except [send].
  */
 @OptIn(UnstableApi::class)
 class MusicPlayer(
     context: Context,
-    private val send: (ShortArray) -> Unit,
+    private val send: (ShortArray, Long) -> Unit,
     private val onChange: (NowPlaying) -> Unit
 ) {
     private val fifo = PcmFifo(AudioPlayer.SAMPLE_RATE * 2)
@@ -169,9 +169,24 @@ class MusicPlayer(
     private fun track(i: MediaItem) = i.localConfiguration!!.tag as Track
 
     fun setMuted(on: Boolean) {
-        // Applied by the output, after the copy for the listeners was taken.
-        player.volume = if (on) 0f else 1f
+        muted = on
+        setVolume()
         report()
+    }
+
+    var muted = false
+        private set
+
+    /** The sound is heard through [send] on this phone too, in step with the others; the player itself is silent then. */
+    var elsewhere = false
+        set(v) {
+            field = v
+            setVolume()
+        }
+
+    // Applied by the output, after the copy for the listeners was taken.
+    private fun setVolume() {
+        player.volume = if (muted || elsewhere) 0f else 1f
     }
 
     /** [moved]: tell [onChange] even if only the position is new. */
@@ -183,7 +198,7 @@ class MusicPlayer(
             track(current),
             playing = player.playWhenReady && player.playbackState != Player.STATE_ENDED && error == null,
             loading = player.playbackState == Player.STATE_BUFFERING,
-            muted = player.volume == 0f,
+            muted = muted,
             error = error?.let { describe(it) },
             queue = (0 until player.mediaItemCount).map { track(player.getMediaItemAt(it)) },
             index = player.currentMediaItemIndex,
@@ -229,7 +244,7 @@ class MusicPlayer(
                 if (wait > 0) Thread.sleep(wait / 1_000_000, (wait % 1_000_000).toInt())
                 // Held up for long (the phone was busy): go on from now instead of rushing to catch up.
                 else if (wait < -MAX_LAG_NS) due = System.nanoTime()
-                if (playing && fifo.take(pcm)) send(pcm)
+                if (playing && fifo.take(pcm)) send(pcm, due / 1_000)
             }
         } catch (_: InterruptedException) {
             // closed

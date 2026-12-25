@@ -86,10 +86,14 @@ class AudioPlayer(
     // AppSettings each time) twice per 10 ms packet.
     @Volatile
     private var playbackOn = true
+    private val app = AppSettings.from(context)
     private val prefs = context.applicationContext.getSharedPreferences(AppSettings.PREFS_NAME, Context.MODE_PRIVATE)
     private val prefsListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == AppSettings.KEY_AUDIO_OUT) playbackOn = wanted()
+        if (key == AppSettings.KEY_SPEAKER_DELAY) speakerDelayUs = readSpeakerDelay()
     }
+
+    private fun readSpeakerDelay() = if (always) (app.speakerDelayMs * 1000).toLong() else 0L
 
     private fun wanted() = always || AudioSettings.playbackEnabled(context)
 
@@ -99,6 +103,46 @@ class AudioPlayer(
     private var clock: ClockSync? = null
     private var send: ((Wire.Message) -> Unit)? = null
     private val transit = TransitWindow()
+
+    // -- phone-to-phone sound only: the finer way to stay in step.
+    private val servo = SyncServo(SAMPLE_RATE).takeIf { always }
+
+    @Volatile
+    private var resync = false
+
+    @Volatile
+    private var speakerDelayUs = 0L
+    private var newestSeq = -1L
+
+    /** Silent, while everything else goes on. */
+    @Volatile
+    var muted = false
+
+    /** The last measured time from the sharer's stamp to this phone's speaker. */
+    @Volatile
+    private var latencyUs: Long? = null
+
+    val report get() = SyncReport(latencyUs, servo?.errorUs?.takeIf { syncDelayUs > 0 })
+
+    /** Goes to the right place at once instead of drifting there. */
+    fun resync() {
+        transit.clear()
+        latencyUs = null
+        resync = true
+    }
+
+    /**
+     * Plays sound of this phone itself, 48 kHz stereo, by the same rules as what comes
+     * over the network, which is what keeps the sharing phone in step with the others.
+     * Always from the same thread.
+     */
+    fun play(pcm: ShortArray, ptsUs: Long) {
+        if (!running) return
+        lastPacketMs = System.nanoTime() / 1_000_000
+        transit.add(PhoneClock.nowUs() - ptsUs)
+        if (playThread == null) startPlayback(2)
+        enqueue(Chunk(pcm, pcm.size / 2, ptsUs))
+    }
 
     /** Smoothed time from writing a frame to the track until it is audible. */
     @Volatile
@@ -116,7 +160,10 @@ class AudioPlayer(
         val a = msg as? Wire.Message.Audio ?: return
         if (!playbackOn) return
         lastPacketMs = System.nanoTime() / 1_000_000
-        clock?.takeIf { it.hasSync }?.let { transit.add(PhoneClock.nowUs() - it.hostToPhoneUs(a.ptsUs)) }
+        // Each datagram also repeats an older frame, which says nothing about the way here.
+        val repeated = always && a.seq <= newestSeq
+        if (!repeated) newestSeq = a.seq
+        if (!repeated) clock?.takeIf { it.hasSync }?.let { transit.add(PhoneClock.nowUs() - it.hostToPhoneUs(a.ptsUs)) }
         // A full queue means decoding is stuck: keep the newest audio.
         while (!rx.offer(a)) rx.poll()
     }
@@ -128,6 +175,9 @@ class AudioPlayer(
         clock = ctx.clock
         send = ctx.send
         syncDelayUs = 0
+        speakerDelayUs = readSpeakerDelay()
+        newestSeq = -1
+        latencyUs = null
         transit.clear()
         outputPipelineUs = FALLBACK_OUTPUT_LATENCY_US
         rx.clear()
@@ -282,6 +332,7 @@ class AudioPlayer(
             var lastReportMs = 0L
             val ts = AudioTimestamp()
             var paused = false
+            var expectedPts = NO_PTS
             while (running) {
                 val chunk = nextChunk()
                 if (chunk == null) {
@@ -309,7 +360,7 @@ class AudioPlayer(
                 }
                 // Muting keeps the track fed, so pacing and the jitter buffer
                 // carry on and unmuting is instant.
-                val on = playbackOn
+                val on = playbackOn && !muted
                 if (on != audible) {
                     audible = on
                     track.setVolume(if (on) 1f else 0f)
@@ -321,12 +372,33 @@ class AudioPlayer(
                 val clk = clock
                 val delayUs = syncDelayUs
                 if (delayUs > 0 && clk != null && clk.hasSync && chunk.ptsUs != NO_PTS) {
-                    val adj = SyncAlign.adjust(audibleAt, clk.hostToPhoneUs(chunk.ptsUs + delayUs), chunk.samples, SAMPLE_RATE)
-                    if (adj.silenceSamples > 0) {
-                        track.write(ShortArray(adj.silenceSamples * channels), 0, adj.silenceSamples * channels, AudioTrack.WRITE_BLOCKING)
-                        written += adj.silenceSamples
+                    if (servo != null) {
+                        // After a pause or a skip the sound continues at another place in time: go there at once.
+                        if (resync || expectedPts == NO_PTS || Math.abs(chunk.ptsUs - expectedPts) > JUMPED_US) servo.reset()
+                        resync = false
+                        expectedPts = chunk.ptsUs + chunk.samples * 1_000_000L / SAMPLE_RATE
+                        val due = clk.hostToPhoneUs(chunk.ptsUs + delayUs) - speakerDelayUs
+                        val step = servo.next(audibleAt - due, chunk.samples)
+                        var left = step.silence
+                        while (left > 0 && running) {
+                            val n = minOf(left, SAMPLE_RATE / 50)
+                            track.write(ShortArray(n * channels), 0, n * channels, AudioTrack.WRITE_BLOCKING)
+                            written += n
+                            left -= n
+                        }
+                        if (step.drop > 0) pcm = pcm.copyOfRange(step.drop * channels, pcm.size)
+                        pcm = SyncServo.stretch(pcm, channels, step.length)
+                    } else {
+                        val adj = SyncAlign.adjust(audibleAt, clk.hostToPhoneUs(chunk.ptsUs + delayUs), chunk.samples, SAMPLE_RATE)
+                        if (adj.silenceSamples > 0) {
+                            track.write(ShortArray(adj.silenceSamples * channels), 0, adj.silenceSamples * channels, AudioTrack.WRITE_BLOCKING)
+                            written += adj.silenceSamples
+                        }
+                        if (adj.dropSamples > 0) pcm = pcm.copyOfRange(adj.dropSamples * channels, pcm.size)
                     }
-                    if (adj.dropSamples > 0) pcm = pcm.copyOfRange(adj.dropSamples * channels, pcm.size)
+                } else if (expectedPts != NO_PTS && chunk.ptsUs == NO_PTS) {
+                    // Made up for a lost packet: the next real one still follows on.
+                    expectedPts += chunk.samples * 1_000_000L / SAMPLE_RATE
                 }
                 track.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
                 written += pcm.size / channels
@@ -354,8 +426,10 @@ class AudioPlayer(
      * timestamp (includes the audio HAL and speaker path) when there is one.
      */
     private fun audibleAtUs(track: AudioTrack, ts: AudioTimestamp, written: Long, nowUs: Long): Long {
-        if (track.getTimestamp(ts)) {
-            return ts.nanoTime / 1000 + (written - ts.framePosition) * 1_000_000L / SAMPLE_RATE
+        // Right after a pause Android still tells the time from before it.
+        if (track.getTimestamp(ts) && (servo == null || nowUs - ts.nanoTime / 1000 < STALE_TIMESTAMP_US)) {
+            val at = ts.nanoTime / 1000 + (written - ts.framePosition) * 1_000_000L / SAMPLE_RATE
+            return if (servo == null) at else maxOf(at, nowUs)
         }
         val queued = (written - (track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL)).coerceAtLeast(0)
         return nowUs + queued * 1_000_000L / SAMPLE_RATE + FALLBACK_OUTPUT_LATENCY_US
@@ -369,7 +443,8 @@ class AudioPlayer(
     private fun reportLatency() {
         val transitUs = transit.percentile() ?: return
         val jitterUs = synchronized(lock) { ctl.targetMs } * 1000L
-        val total = transitUs + DECODE_ALLOWANCE_US + jitterUs + outputPipelineUs
+        val total = transitUs + DECODE_ALLOWANCE_US + jitterUs + outputPipelineUs + speakerDelayUs
+        latencyUs = total
         Log.i(
             TAG,
             "latency ${total / 1000} ms = transit ${transitUs / 1000} + decode ${DECODE_ALLOWANCE_US / 1000} " +
@@ -441,6 +516,8 @@ class AudioPlayer(
         private const val REPORT_INTERVAL_MS = 2_000L
         private const val FALLBACK_OUTPUT_LATENCY_US = 40_000L
         private const val DECODE_ALLOWANCE_US = 10_000L
+        private const val JUMPED_US = 5_000L
+        private const val STALE_TIMESTAMP_US = 500_000L
         private const val SYNC_QUEUE_SLACK_MS = 300
         /** No audio from the host for this long: pause the track. */
         private const val IDLE_PAUSE_MS = 1_000L

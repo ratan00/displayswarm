@@ -66,7 +66,7 @@ class MusicPlayerTest {
 
     private var now: NowPlaying? = null
 
-    private fun player() = MusicPlayer(RuntimeEnvironment.getApplication(), {}, { now = it }).also { p -> closing += { p.close() } }
+    private fun player() = MusicPlayer(RuntimeEnvironment.getApplication(), { _, _ -> }, { now = it }).also { p -> closing += { p.close() } }
 
     private fun titles() = now!!.queue.map { it.title }
 

@@ -143,6 +143,7 @@ class AppSettings(private val store: SettingsStore) {
         const val PREFS_NAME = "displayswarm"
 
         /** Speaker output from the host is on. */
+        const val MAX_SPEAKER_DELAY_MS = 500f
         const val KEY_AUDIO_OUT = "audio_out"
         const val KEY_VIDEO_QUALITY = "video_quality"
 
@@ -151,6 +152,8 @@ class AppSettings(private val store: SettingsStore) {
         const val KEY_TOUCH_MODE = "touch_mode"
         const val KEY_KEEP_SCREEN_ON = "keep_screen_on"
         const val KEY_AUTO_RECONNECT = "auto_reconnect"
+        const val KEY_SOUND_SYNC = "sound_sync"
+        const val KEY_SPEAKER_DELAY = "speaker_delay_ms"
         const val KEY_ROTATION_LOCK = "rotation_lock"
         const val KEY_SHOW_STATS = "show_stats"
         const val KEY_PALM_REJECTION = "palm_rejection"
@@ -212,6 +215,16 @@ class AppSettings(private val store: SettingsStore) {
     var autoReconnect: Boolean
         get() = store.getBoolean(KEY_AUTO_RECONNECT, true)
         set(v) = set(KEY_AUTO_RECONNECT, v)
+
+    /** Phone-to-phone sound: play at the same moment as the other phones. */
+    var soundSync: Boolean
+        get() = store.getBoolean(KEY_SOUND_SYNC, true)
+        set(v) = set(KEY_SOUND_SYNC, v)
+
+    /** How much later than Android says this phone's speaker or earbuds sound. */
+    var speakerDelayMs: Float
+        get() = store.getFloat(KEY_SPEAKER_DELAY, 0f).coerceIn(0f, MAX_SPEAKER_DELAY_MS)
+        set(v) = set(KEY_SPEAKER_DELAY, v.coerceIn(0f, MAX_SPEAKER_DELAY_MS))
 
     var rotationLock: Boolean
         get() = store.getBoolean(KEY_ROTATION_LOCK, false)

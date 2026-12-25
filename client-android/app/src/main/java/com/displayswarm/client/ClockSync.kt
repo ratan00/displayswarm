@@ -41,6 +41,10 @@ class ClockSync {
         best = samples.minBy { it.rttUs }
     }
 
+    /** Measures anew; the old estimate holds until the first new sample. */
+    @Synchronized
+    fun restart() = samples.clear()
+
     /** Converts a host-clock timestamp to the phone clock. */
     fun hostToPhoneUs(hostUs: Long): Long = hostUs - offsetUs
 

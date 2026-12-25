@@ -18,6 +18,7 @@ Use your Android phones or tablets as a second monitor/speaker for your Linux PC
   - Built-in player, with no permission prompt or account: songs from [Audius](https://audius.co), radio stations from [Radio Browser](https://www.radio-browser.info), or audio files on the phone. A search goes from the phone straight to that service
   - Favourites, playlists, a queue, shuffle and repeat, and controls on the lock screen. It also plays with no other phone around
   - Or the sound of other apps (Android 10+, behind Android's screen-recording prompt). Calls are never shared, and apps can refuse to have their sound captured
+  - The phones keep in sync: each measures its delay all the time and all play at the pace of the slowest. **Sync now** measures again, a switch turns it off, and a slider makes up for a slow Bluetooth speaker. With other apps' sound, only the listening phones can be kept in sync with each other
   - New, not yet tried on real phones
 - Clipboard sharing and file transfer
 - Phone battery on the host, per-device settings

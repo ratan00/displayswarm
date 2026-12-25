@@ -26,22 +26,29 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Podcasts
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.QrCodeScanner
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -53,6 +60,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
@@ -61,6 +71,7 @@ import com.google.zxing.client.android.Intents
 import com.journeyapps.barcodescanner.BarcodeEncoder
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
 
 /** Phone-to-phone sound: play music or share this phone's sound, or scan another phone's code to hear it here. */
@@ -256,7 +267,7 @@ class SoundShareActivity : AppCompatActivity() {
         var showing by remember { mutableStateOf(false) }
         Box(Modifier.onSizeChanged { onPlayerHeight(it.height) }) { NowPlayingBar(music, SoundShareService.controls, actions, ::stop) }
         val link = state.code
-        if (link != null) ActionTile(Icons.Filled.QrCode2, "Listen together", listeners(state.listeners) + ". Tap to show the code") { showing = true }
+        if (link != null) ActionTile(Icons.Filled.QrCode2, "Listen together", listeners(state.listeners) + ". Tap for the code and sync") { showing = true }
         else ActionTile(Icons.Filled.WifiOff, "Only on this phone", "For others to listen, join the same Wi-Fi or turn on the hotspot, then tap here") { SoundShareService.shareMusic() }
         QueueCard(music, SoundShareService.controls, actions)
         if (showing && link != null) AlertDialog(
@@ -269,6 +280,7 @@ class SoundShareActivity : AppCompatActivity() {
                 ) {
                     Code(link)
                     Text(listeners(state.listeners))
+                    SyncControls(state.sync, active = state.listeners > 0)
                     Muted(HOW, textAlign = TextAlign.Center)
                 }
             },
@@ -283,6 +295,7 @@ class SoundShareActivity : AppCompatActivity() {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Text(listeners(state.listeners), style = MaterialTheme.typography.titleLarge)
             Code(link)
+            if (state.listeners > 0) Panel { SyncControls(state.sync, active = true, ownSound = false) }
             Muted(HOW, textAlign = TextAlign.Center)
             Button(onClick = ::stop) { Text("Stop sharing") }
         }
@@ -300,11 +313,63 @@ class SoundShareActivity : AppCompatActivity() {
             IconTile(Icons.Filled.Headphones, Scheme.primaryContainer, Scheme.onPrimaryContainer, Modifier.size(88.dp))
             Text(if (state.connected) "Listening to ${state.name}" else "Looking for ${state.name}\u2026", style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
             Muted("It keeps playing with the screen off. The volume keys set how loud.", textAlign = TextAlign.Center)
+            SyncControls(state.sync, active = state.connected)
             Button(onClick = ::stop) { Text("Stop listening") }
         }
     }
 
+    /** [ownSound]: this phone's own sound can be kept in step, which that of other apps cannot. */
+    @Composable
+    private fun SyncControls(sync: SyncStatus, active: Boolean, ownSound: Boolean = true) {
+        val settings = remember { AppSettings.from(this) }
+        var on by remember { mutableStateOf(settings.soundSync) }
+        var late by remember { mutableFloatStateOf(settings.speakerDelayMs) }
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                Modifier.fillMaxWidth().toggleable(on, role = Role.Switch) { on = it; SoundShareService.setSync(this@SoundShareActivity, it) },
+                horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Keep phones in sync", style = MaterialTheme.typography.titleSmall)
+                    Muted(syncText(sync, on, active))
+                }
+                Switch(checked = on, onCheckedChange = null)
+            }
+            if (on) {
+                FilledTonalButton(onClick = { SoundShareService.resync() }, enabled = active) {
+                    Icon(Icons.Filled.Sync, null, Modifier.size(18.dp))
+                    Text("Sync now", Modifier.padding(start = 8.dp))
+                }
+                if (ownSound) {
+                    Row {
+                        Text("Speaker delay", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                        Muted("${late.toInt()} ms")
+                    }
+                    Slider(
+                        value = late, valueRange = 0f..AppSettings.MAX_SPEAKER_DELAY_MS, onValueChange = { late = (it / 10).roundToInt() * 10f },
+                        onValueChangeFinished = { settings.speakerDelayMs = late },
+                        modifier = Modifier.semantics { contentDescription = "Speaker delay" }
+                    )
+                    Muted("If this phone sounds late, as Bluetooth speakers can, raise it until the phones match.")
+                } else Muted("The listening phones are kept in sync with each other. This phone plays a little ahead of them.")
+            }
+        }
+    }
+
     companion object {
+        internal fun syncText(s: SyncStatus, on: Boolean, active: Boolean): String {
+            val behind = s.latencyUs?.let { "About ${it / 1000} ms behind" }
+            return when {
+                !on -> if (active && behind != null) "Off. $behind" else "Off. Each phone plays as soon as it can"
+                !active -> "Starts when a phone listens"
+                s.delayUs == 0L -> behind ?: "Measuring\u2026"
+                s.worstErrorUs == null -> "Measuring\u2026"
+                s.worstErrorUs < 1_000 -> "In sync, less than 1 ms off"
+                s.worstErrorUs <= 20_000 -> "In sync, ${s.worstErrorUs / 1000} ms off"
+                else -> "Catching up, ${s.worstErrorUs / 1000} ms off"
+            }
+        }
+
         private val HOW = "On the other phone: DisplaySwarm > Music and sound > Listen to another phone. Up to ${SoundSender.MAX_LISTENERS} can listen. " +
             "Anyone who scans this code hears this phone until you stop."
 

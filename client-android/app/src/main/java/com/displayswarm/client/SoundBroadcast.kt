@@ -7,7 +7,7 @@ import java.security.SecureRandom
 class SoundShareException(message: String) : Exception(message)
 
 /** The sending half every kind of sharing has in common: the code, the encoder and the listeners. */
-class SoundBroadcast(onListeners: (Int) -> Unit) {
+class SoundBroadcast(own: () -> SyncReport? = { null }, onSync: (SyncStatus) -> Unit = {}, onListeners: (Int) -> Unit) {
     val link: SoundLink
     private val sender: SoundSender
     private var encoder = 0L
@@ -22,18 +22,22 @@ class SoundBroadcast(onListeners: (Int) -> Unit) {
         }
         val key = ByteArray(SoundLink.KEY_LEN).also { SecureRandom().nextBytes(it) }
         link = SoundLink(sockets.map { it.localAddress.hostAddress!! }, sockets.first().localPort, key, Build.MODEL ?: "Android")
-        sender = SoundSender(sockets, key, onListeners = onListeners)
+        sender = SoundSender(sockets, key, own = own, onSync = onSync, onListeners = onListeners)
     }
 
     fun start() = sender.start()
 
-    /** Sends [FRAME] stereo samples; does nothing while nobody listens. Always from the same thread. */
-    fun send(pcm: ShortArray) {
+    fun setSync(on: Boolean) = sender.setSync(on)
+
+    fun resync() = sender.resync()
+
+    /** Sends [FRAME] stereo samples stamped [ptsUs] on [PhoneClock]; does nothing while nobody listens. Always from the same thread. */
+    fun send(pcm: ShortArray, ptsUs: Long = PhoneClock.nowUs()) {
         if (!sender.hasListeners()) return
         if (encoder == 0L) encoder = OpusNative.encoderCreate(CHANNELS, BITRATE, voice = false)
         check(encoder != 0L) { "no Opus encoder" }
         val n = OpusNative.encode(encoder, pcm, FRAME, packet)
-        if (n > 0) sender.send(Wire.Message.Audio(Wire.MSG_AUDIO_FRAME, seq++, PhoneClock.nowUs(), CHANNELS, packet.copyOf(n)))
+        if (n > 0) sender.send(Wire.Message.Audio(Wire.MSG_AUDIO_FRAME, seq++, ptsUs, CHANNELS, packet.copyOf(n)))
     }
 
     /** Call once the thread that calls [send] is gone. */
