@@ -9,7 +9,7 @@ arch=('x86_64')
 url='https://github.com/ratan00/DisplaySwarm'
 license=('custom')
 depends=('ffmpeg' 'x264' 'pipewire' 'opus' 'libxcb' 'libx11' 'fontconfig' 'mesa'
-         'libxkbcommon' 'wayland')
+         'libxkbcommon' 'libxkbcommon-x11' 'wayland')
 makedepends=('cargo' 'clang' 'pkgconf')
 options=('!lto')
 

@@ -1,0 +1,70 @@
+name: ci
+# Runs the tests on every push, and on pull requests from forks (a branch in this
+# repository is already covered by its push).
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Keep in step with release.yml.
+env:
+  RUST_TOOLCHAIN: '1.98.1'
+
+jobs:
+  host:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config clang libclang-dev \
+            libavcodec-dev libavformat-dev libavutil-dev libavfilter-dev libswscale-dev libx264-dev \
+            libpipewire-0.3-dev libopus-dev libxcb1-dev libx11-dev libfontconfig-dev \
+            libgbm-dev libxkbcommon-dev libwayland-dev libudev-dev libssl-dev \
+            libegl-dev
+          rustup toolchain install $RUST_TOOLCHAIN --profile minimal
+          rustup default $RUST_TOOLCHAIN
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            host/target
+            lamco-pipewire/target
+          key: host-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('host/Cargo.lock', 'lamco-pipewire/Cargo.lock') }}
+      # Tests that need a desktop session or real hardware are #[ignore]d.
+      - run: cargo test --locked --no-fail-fast
+        working-directory: host
+      - run: cargo test --locked --no-fail-fast
+        working-directory: lamco-pipewire
+
+  # Compiles the Windows code paths; running them needs a Windows machine.
+  windows-check:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
+          rustup toolchain install $RUST_TOOLCHAIN --profile minimal --target x86_64-pc-windows-gnu
+          rustup default $RUST_TOOLCHAIN
+      - run: cargo check --locked --lib --bins --no-default-features --target x86_64-pc-windows-gnu
+        working-directory: host
+
+  android:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17', cache: gradle }
+      - run: ./gradlew testDebugUnitTest assembleDebug
+        working-directory: client-android

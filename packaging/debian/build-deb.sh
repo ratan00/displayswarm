@@ -19,6 +19,10 @@ install -Dm644 "$root/NOTICE" "$stage/usr/share/doc/displayswarm/NOTICE"
 # Dependencies come from the binaries' real shared-library needs.
 deps=$(cd "$stage" && dpkg-shlibdeps -O -e usr/bin/displayswarm -e usr/bin/displayswarm-hostd 2>/dev/null \
     | sed 's/^shlibs:Depends=//' || true)
+deps=${deps:-libavcodec-dev, libx264-dev, libpipewire-0.3-0, libopus0}
+# The window toolkit loads this one at run time (dlopen), so shlibdeps cannot see
+# it; without it the window crashes at start on X11.
+deps="$deps, libxkbcommon-x11-0"
 mkdir -p "$stage/DEBIAN"
 cat > "$stage/DEBIAN/control" <<CTL
 Package: displayswarm
@@ -26,7 +30,7 @@ Version: $ver
 Section: utils
 Priority: optional
 Architecture: amd64
-Depends: ${deps:-libavcodec-dev, libx264-dev, libpipewire-0.3-0, libopus0}
+Depends: $deps
 Recommends: pipewire, xdg-desktop-portal
 Maintainer: ARATAN <abhishekrat123@gmail.com>
 Homepage: https://github.com/ratan00/DisplaySwarm
