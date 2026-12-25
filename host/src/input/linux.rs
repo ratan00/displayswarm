@@ -45,7 +45,6 @@ const ABS_TILT_Y: u16 = 0x1b;
 
 // Multi-touch axes
 const ABS_MT_SLOT: u16 = 0x2f;
-const ABS_MT_TOUCH_MAJOR: u16 = 0x30;
 const ABS_MT_POSITION_X: u16 = 0x35;
 const ABS_MT_POSITION_Y: u16 = 0x36;
 const ABS_MT_TRACKING_ID: u16 = 0x39;

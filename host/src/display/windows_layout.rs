@@ -13,7 +13,9 @@
 //! ([`plan_primary`]); the relative arrangement does not change. The planning
 //! is plain data and unit-tested on every platform.
 
-use super::model::{Layout, LayoutCaps, Output};
+use super::model::{Layout, LayoutCaps};
+#[cfg(any(windows, test))]
+use super::model::Output;
 #[cfg(windows)]
 use super::model::LayoutOp;
 use super::OutputRegion;
