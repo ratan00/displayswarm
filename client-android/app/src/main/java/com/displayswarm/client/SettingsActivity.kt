@@ -16,12 +16,13 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.ui.platform.ComposeView
 import androidx.core.view.ViewCompat
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.chip.Chip
 import com.google.android.material.chip.ChipGroup
-import com.google.android.material.slider.Slider
 import com.google.android.material.materialswitch.MaterialSwitch
+import com.google.android.material.slider.Slider
 import kotlin.math.roundToInt
 
 /**
@@ -51,7 +52,7 @@ class SettingsActivity : AppCompatActivity() {
         val s = state.settings
         val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(8), dp(16), dp(32))
+            setPadding(dp(16), dp(8), dp(16), dp(96))
         }
         val scroll = ScrollView(this).apply {
             setBackgroundColor(getColor(R.color.vm_bg))
@@ -61,7 +62,13 @@ class SettingsActivity : AppCompatActivity() {
             val width = minOf(resources.displayMetrics.widthPixels, dp(680))
             addView(page, FrameLayout.LayoutParams(width, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL))
         }
-        setContentView(scroll)
+        setContentView(FrameLayout(this).apply {
+            addView(scroll)
+            // Lies over the scrolling view, not in it, so it does not touch how that scrolls.
+            addView(ComposeView(context).apply {
+                setContent { AppTheme { MiniPlayer { startActivity(android.content.Intent(context, SoundShareActivity::class.java)) } } }
+            }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
+        })
 
         page.addView(LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL

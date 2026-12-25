@@ -1,6 +1,11 @@
 package com.displayswarm.client
 
 import android.util.Log
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -9,8 +14,10 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -43,9 +50,11 @@ import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -378,3 +387,62 @@ fun QueueCard(now: NowPlaying, player: MusicPlayer?, actions: TrackActions) {
 }
 
 private const val SHORT = 5
+
+/** Room to leave below what scrolls under a [MiniPlayer]. */
+internal val MINI_PLAYER_SPACE = 84.dp
+
+/**
+ * The player as a strip that floats at the bottom of a screen while the full one
+ * is out of sight. Shows nothing without music. [onOpen] leads to the full player.
+ */
+@Composable
+fun MiniPlayer(modifier: Modifier = Modifier, visible: Boolean = true, onOpen: () -> Unit) {
+    val state by SoundShareService.state.collectAsState()
+    val music = (state as? SoundShareState.Sharing)?.music
+    // Kept while the strip slides away after "Stop", when there is no music any more.
+    var last by remember { mutableStateOf(music) }
+    if (music != null) last = music
+    AnimatedVisibility(visible && music != null, modifier, enter = slideInVertically { it } + fadeIn(), exit = slideOutVertically { it } + fadeOut()) {
+        // Not across the whole of a wide screen.
+        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { last?.let { MiniPlayerStrip(it, SoundShareService.controls, onOpen) } }
+    }
+}
+
+@Composable
+private fun MiniPlayerStrip(now: NowPlaying, player: MusicPlayer?, onOpen: () -> Unit) = Surface(
+    Modifier.padding(horizontal = 12.dp, vertical = 8.dp).widthIn(max = 560.dp).fillMaxWidth(),
+    shape = MaterialTheme.shapes.medium, color = Scheme.secondaryContainer, contentColor = Scheme.onSurface, shadowElevation = 8.dp
+) {
+    Column(Modifier.clickable(onClickLabel = "Open the player", onClick = onOpen)) {
+        Row(
+            Modifier.padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconTile(if (now.track.live) Icons.Filled.Radio else Icons.Filled.MusicNote, Scheme.primaryContainer, Scheme.onPrimaryContainer)
+            Column(Modifier.weight(1f)) {
+                Text(now.track.title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
+                Line(now.error ?: if (now.loading) "Loading\u2026" else now.track.artist)
+            }
+            Row {
+                IconButton(onClick = { player?.setPlaying(!now.playing) }) {
+                    if (now.playing) Icon(Icons.Filled.Pause, "Pause") else Icon(Icons.Filled.PlayArrow, "Play")
+                }
+                IconButton(onClick = { player?.skip(1) }, enabled = now.hasNext) { Icon(Icons.Filled.SkipNext, "Next") }
+            }
+        }
+        if (now.durationMs > 0) {
+            var position by remember(now.track) { mutableLongStateOf(player?.positionMs ?: 0) }
+            LaunchedEffect(player, now.track, now.playing) {
+                position = player?.positionMs ?: 0
+                while (now.playing) {
+                    delay(1_000)
+                    position = player?.positionMs ?: 0
+                }
+            }
+            LinearProgressIndicator(
+                progress = { (position.toFloat() / now.durationMs).coerceIn(0f, 1f) },
+                modifier = Modifier.fillMaxWidth().height(3.dp), trackColor = Scheme.outlineVariant, drawStopIndicator = {}
+            )
+        }
+    }
+}

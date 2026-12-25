@@ -374,7 +374,8 @@ class SoundShareService : Service() {
         private const val EXTRA_CONSENT = "consent"
         private const val EXTRA_LINK = "link"
 
-        private val mutableState = MutableStateFlow<SoundShareState>(SoundShareState.Idle())
+        @androidx.annotation.VisibleForTesting
+        internal val mutableState = MutableStateFlow<SoundShareState>(SoundShareState.Idle())
         val state: StateFlow<SoundShareState> = mutableState
 
         /** Capturing other apps' sound came with Android 10; encoding it needs the native library. */

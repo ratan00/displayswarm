@@ -13,7 +13,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -40,14 +42,17 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
@@ -56,6 +61,7 @@ import com.google.zxing.client.android.Intents
 import com.journeyapps.barcodescanner.BarcodeEncoder
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import kotlinx.coroutines.launch
 
 /** Phone-to-phone sound: play music or share this phone's sound, or scan another phone's code to hear it here. */
 class SoundShareActivity : AppCompatActivity() {
@@ -186,29 +192,37 @@ class SoundShareActivity : AppCompatActivity() {
             val music = (state as? SoundShareState.Sharing)?.music
             // Held sideways, what plays stays in view beside the search.
             val split = maxWidth >= 720.dp && music != null
+            val scroll = rememberScrollState()
+            val scope = rememberCoroutineScope()
+            var playerHeight by remember { mutableIntStateOf(0) }
             Column(Modifier.fillMaxSize()) {
                 Row(Modifier.padding(horizontal = 8.dp, vertical = 8.dp)) { BackBar("Music and sound") { finish() } }
                 if (split) Row(Modifier.weight(1f)) {
-                    Pane(Modifier.weight(1f)) { Playing(state, music) }
+                    Pane(Modifier.weight(1f), scroll) { Playing(state, music) { playerHeight = it } }
                     Pane(Modifier.weight(1f)) { Browser(music.track) }
-                } else Pane(Modifier.weight(1f)) {
+                } else Pane(Modifier.weight(1f), scroll) {
                     when (state) {
                         is SoundShareState.Idle -> Idle(state.message)
                         is SoundShareState.Sharing -> if (music != null) {
-                            Playing(state, music)
+                            Playing(state, music) { playerHeight = it }
                             Browser(music.track)
                         } else Capturing(state)
                         is SoundShareState.Listening -> Listening(state)
                     }
                 }
             }
+            // The player is the first thing in its column. Scrolled by most of its height, its buttons are out of
+            // sight; all of it may never be, as a tall phone has little to scroll.
+            MiniPlayer(Modifier.align(Alignment.BottomCenter), visible = playerHeight > 0 && scroll.value >= playerHeight * 3 / 4) {
+                scope.launch { scroll.animateScrollTo(0) }
+            }
             AddToPlaylistDialog(actions)
         }
     }
 
     @Composable
-    private fun Pane(modifier: Modifier, content: @Composable ColumnScope.() -> Unit) = Column(
-        modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 32.dp),
+    private fun Pane(modifier: Modifier, scroll: ScrollState = rememberScrollState(), content: @Composable ColumnScope.() -> Unit) = Column(
+        modifier.fillMaxSize().verticalScroll(scroll).padding(start = 16.dp, end = 16.dp, bottom = MINI_PLAYER_SPACE),
         verticalArrangement = Arrangement.spacedBy(12.dp), content = content
     )
 
@@ -238,9 +252,9 @@ class SoundShareActivity : AppCompatActivity() {
 
     /** The app's own music; the code for others is a tap away, so the music has the room. */
     @Composable
-    private fun Playing(state: SoundShareState.Sharing, music: NowPlaying) {
+    private fun Playing(state: SoundShareState.Sharing, music: NowPlaying, onPlayerHeight: (Int) -> Unit) {
         var showing by remember { mutableStateOf(false) }
-        NowPlayingBar(music, SoundShareService.controls, actions, ::stop)
+        Box(Modifier.onSizeChanged { onPlayerHeight(it.height) }) { NowPlayingBar(music, SoundShareService.controls, actions, ::stop) }
         val link = state.code
         if (link != null) ActionTile(Icons.Filled.QrCode2, "Listen together", listeners(state.listeners) + ". Tap to show the code") { showing = true }
         else ActionTile(Icons.Filled.WifiOff, "Only on this phone", "For others to listen, join the same Wi-Fi or turn on the hotspot, then tap here") { SoundShareService.shareMusic() }

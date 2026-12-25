@@ -40,6 +40,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -89,6 +90,10 @@ fun HomeScreen(state: ClientUiState, actions: ClientActions) {
     val list: @Composable () -> Unit = { PcList(pcs, actions) { forgetting = it } }
     val connect: @Composable () -> Unit = { ConnectNew(state, actions) { typing = true } }
 
+    val sound by SoundShareService.state.collectAsState()
+    // So that the last entry can be scrolled clear of the strip.
+    val below = if ((sound as? SoundShareState.Sharing)?.music != null) MINI_PLAYER_SPACE else 0.dp
+
     Surface(Modifier.fillMaxSize(), color = Scheme.background) {
         BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
             // Each scrolling column holds its own padding, so the content reaches the screen's edge while it moves.
@@ -96,16 +101,16 @@ fun HomeScreen(state: ClientUiState, actions: ClientActions) {
                 Header(actions, state, Modifier.padding(start = 24.dp, end = 12.dp, top = 12.dp), music = true)
                 Row(Modifier.weight(1f)) {
                     Column(
-                        Modifier.weight(1.1f).fillMaxHeight().verticalScroll(rememberScrollState()).padding(start = 24.dp, end = 12.dp, top = 8.dp, bottom = 24.dp),
+                        Modifier.weight(1.1f).fillMaxHeight().verticalScroll(rememberScrollState()).padding(start = 24.dp, end = 12.dp, top = 8.dp, bottom = 24.dp + below),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) { status(); list() }
                     Column(
-                        Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState()).padding(start = 12.dp, end = 24.dp, top = 8.dp, bottom = 24.dp),
+                        Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState()).padding(start = 12.dp, end = 24.dp, top = 8.dp, bottom = 24.dp + below),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) { connect() }
                 }
             } else Column(
-                Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 32.dp),
+                Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 32.dp + below),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Header(actions, state)
@@ -117,6 +122,7 @@ fun HomeScreen(state: ClientUiState, actions: ClientActions) {
                 SectionTitle("Without a PC")
                 ActionTile(Icons.Filled.LibraryMusic, "Music and sound", "Play music, here and on other phones", onClick = actions::openSoundShare)
             }
+            MiniPlayer(Modifier.align(Alignment.BottomCenter), onOpen = actions::openSoundShare)
         }
     }
 }
