@@ -89,6 +89,7 @@ class SettingsActivity : AppCompatActivity() {
         column.section("Sound")
         column.switchRow("Host audio on this phone", null, state.audioOut) { actions.setAudio(it) }
         column.switchRow("Phone microphone to host", null, state.mic) { actions.setMic(it) }
+        column.addView(themedButton("Phone-to-phone sound") { startActivity(android.content.Intent(this, SoundShareActivity::class.java)) })
 
         column.section("Display")
         column.switchRow("Scale this screen on the host", "On: the host scales this phone's monitor to its screen density. Off: the scale below is used. Applies on the next connection.", state.autoScale) {

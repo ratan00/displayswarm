@@ -163,6 +163,8 @@ interface ClientActions {
     fun connectUsb()
     /** Opens the camera to scan the pairing code the PC shows. */
     fun scanPairingCode()
+    /** Opens the phone-to-phone sound screen. */
+    fun openSoundShare()
     fun forgetHost(host: KnownHost)
     /** Forgets the PC whose pinned certificate the last connection rejected, so it can be paired again. */
     fun forgetLastPinnedHost()
@@ -183,7 +185,7 @@ interface ClientActions {
 }
 
 /** The app's palette as the Material scheme, so dialogs, fields and switches match. */
-private val Scheme = darkColorScheme(
+internal val Scheme = darkColorScheme(
     background = Color(0xFF11111B),
     onBackground = Color(0xFFCDD6F4),
     surface = Color(0xFF1E1E2E),
@@ -213,6 +215,7 @@ fun ClientUi(state: ClientUiState, actions: ClientActions) {
                     onConnect = actions::connectHost,
                     onConnectUsb = actions::connectUsb,
                     onScan = actions::scanPairingCode,
+                    onSoundShare = actions::openSoundShare,
                     onSettings = { state.settingsOpen = true }
                 )
             } else {
@@ -250,6 +253,7 @@ fun ConnectScreen(
     onConnect: (HostEntry) -> Unit,
     onConnectUsb: () -> Unit,
     onScan: () -> Unit,
+    onSoundShare: () -> Unit,
     onSettings: () -> Unit
 ) {
     var pendingForget by remember { mutableStateOf<KnownHost?>(null) }
@@ -317,7 +321,10 @@ fun ConnectScreen(
                         }
                     }
                 }
-                TextButton(onClick = onSettings) { Text("Settings") }
+                Row {
+                    TextButton(onClick = onSettings) { Text("Settings") }
+                    TextButton(onClick = onSoundShare) { Text("Phone-to-phone sound") }
+                }
             }
             Column(Modifier.weight(1f).fillMaxHeight().padding(start = 12.dp, top = 24.dp, end = 24.dp, bottom = 24.dp)) {
                 Text("Wi-Fi hosts", style = MaterialTheme.typography.titleMedium)

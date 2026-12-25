@@ -8,6 +8,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <!-- Phone-to-phone sound: recording what this phone plays. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
@@ -27,6 +29,12 @@
         <activity
             android:name=".SettingsActivity"
             android:exported="false"
+            android:theme="@style/Theme.DisplaySwarm.Settings" />
+        <activity
+            android:name=".SoundShareActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:label="Phone-to-phone sound"
             android:theme="@style/Theme.DisplaySwarm.Settings" />
         <activity
             android:name=".MainActivity"
@@ -69,6 +77,10 @@
             android:name=".SessionService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback|connectedDevice" />
+        <service
+            android:name=".SoundShareService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection|mediaPlayback" />
 
         <!-- Serves images synced from the host clipboard to the phone clipboard. -->
         <provider

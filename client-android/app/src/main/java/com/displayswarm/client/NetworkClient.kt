@@ -73,7 +73,7 @@ class NetworkClient(
                 sock.sendBufferSize = 64 * 1024
                 sock.receiveBufferSize = 1024 * 1024 // 1MB buffer for video frames
                 sock.soTimeout = READ_TIMEOUT_MS
-                localAddressOnSameSubnet(host)?.let { local ->
+                LocalNet.addressTowards(host)?.let { local ->
                     // A phone acting as the hotspot routes its own apps out over mobile
                     // data, so a connect to a client on the hotspot subnet fails with
                     // EINVAL. Binding to our address on that subnet picks the right route.
@@ -168,23 +168,6 @@ class NetworkClient(
                 finish()
             }
         }
-    }
-
-    /** This phone's IPv4 address on the same subnet as [host], if it has one. */
-    private fun localAddressOnSameSubnet(host: String): java.net.InetAddress? = try {
-        val target = java.net.InetAddress.getByName(host).address
-        if (target.size != 4) null else java.net.NetworkInterface.getNetworkInterfaces().toList()
-            .filter { it.isUp && !it.isLoopback }
-            .flatMap { it.interfaceAddresses }
-            .firstOrNull { ia ->
-                val a = ia.address.address
-                val bits = ia.networkPrefixLength.toInt()
-                a.size == 4 && (0 until bits).all { i ->
-                    ((a[i / 8].toInt() shr (7 - i % 8)) and 1) == ((target[i / 8].toInt() shr (7 - i % 8)) and 1)
-                }
-            }?.address
-    } catch (_: Exception) {
-        null
     }
 
     fun queueInput(packet: ByteArray) {
