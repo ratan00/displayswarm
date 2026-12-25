@@ -115,4 +115,11 @@ class AppSettingsTest {
         // The pen's own eraser end stays an eraser whatever the buttons do.
         assertEquals(Wire.PEN_TOOL_ERASER, PenButtonMapping(PenButtonAction.NONE, PenButtonAction.NONE).apply(false, false, Wire.PEN_TOOL_ERASER).tool)
     }
+
+    @Test fun rotationIsFreeUntilLocked() {
+        val store = MapStore()
+        org.junit.Assert.assertFalse(AppSettings(store).rotationLock)
+        AppSettings(store).rotationLock = true
+        org.junit.Assert.assertTrue(AppSettings(store).rotationLock)
+    }
 }

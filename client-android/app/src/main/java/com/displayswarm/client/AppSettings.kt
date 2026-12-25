@@ -214,7 +214,7 @@ class AppSettings(private val store: SettingsStore) {
         set(v) = set(KEY_AUTO_RECONNECT, v)
 
     var rotationLock: Boolean
-        get() = store.getBoolean(KEY_ROTATION_LOCK, true)
+        get() = store.getBoolean(KEY_ROTATION_LOCK, false)
         set(v) = set(KEY_ROTATION_LOCK, v)
 
     var showStats: Boolean
