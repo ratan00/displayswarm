@@ -40,7 +40,7 @@ jobs:
           sh scripts/install-rustup.sh "$RUST_TOOLCHAIN"
       - run: . "$HOME/.cargo/env" && cd host && cargo build --release --locked
       - run: packaging/debian/build-deb.sh
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: deb
           path: '*.deb'
@@ -63,7 +63,7 @@ jobs:
           # PATH come from the builder's own profile and find cargo. It also starts in
           # the builder's home, so cd to the checkout by absolute path ($PWD expands here).
           su - builder -c "sh $PWD/scripts/install-rustup.sh $RUST_TOOLCHAIN && cd $PWD/packaging/arch && makepkg -f --nodeps"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: arch
           path: 'packaging/arch/*.pkg.tar.zst'
@@ -82,7 +82,7 @@ jobs:
           sh scripts/install-rustup.sh "$RUST_TOOLCHAIN"
       - run: . "$HOME/.cargo/env" && cd host && cargo build --release --locked
       - run: packaging/appimage/build-appimage.sh
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: appimage
           path: '*.AppImage'
@@ -119,7 +119,7 @@ jobs:
       - run: cargo test --locked --features encoders
         working-directory: host
       - run: packaging/windows/package.ps1
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows
           path: 'DisplaySwarm-*-windows-x64.zip'
@@ -147,7 +147,7 @@ jobs:
           echo "$DS_KEYSTORE_BASE64" | base64 -d > "$DS_KEYSTORE"
           cd client-android && ./gradlew assembleRelease
       - run: cp client-android/app/build/outputs/apk/release/app-release.apk DisplaySwarm-${GITHUB_REF_NAME#v}.apk
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: apk
           path: '*.apk'
