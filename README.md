@@ -14,6 +14,7 @@ Use your Android phones or tablets as a second monitor/speaker for your Linux PC
 - Touch, multi-touch gestures and pressure/tilt stylus input
 - Extend, mirror, or use the phone as your main screen
 - Laptop audio on the phone, phone microphone to the laptop, synced across devices
+- Phone-to-phone sound, without a PC: one phone (Android 10+) shares what it plays, up to 8 others scan its code and hear it, encrypted, over the same Wi-Fi or hotspot. Calls are never shared, and apps can refuse to have their sound captured. New, not yet tried on real phones
 - Clipboard sharing and file transfer
 - Phone battery on the host, per-device settings
 - Optional automatic screen scaling for the phone's monitor (KDE, GNOME); switch it off in the host or in the Android app settings

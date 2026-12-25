@@ -349,6 +349,11 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, ClientActions 
             }
             return@registerForActivityResult
         }
+        if (SoundLink.parse(text) != null) {
+            // Another phone's sound code: this is the wrong scanner for it, but there is no doubt what it is for.
+            startActivity(Intent(this, SoundShareActivity::class.java).putExtra(SoundShareActivity.EXTRA_LINK, text))
+            return@registerForActivityResult
+        }
         val qr = QrPairing.parse(text)
         if (qr == null) {
             ui.status = "That is not a DisplaySwarm pairing code"
@@ -373,6 +378,10 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, ClientActions 
                 .setPrompt("Point the camera at the pairing code on the PC")
                 .setBeepEnabled(false)
         )
+    }
+
+    override fun openSoundShare() {
+        startActivity(Intent(this, SoundShareActivity::class.java))
     }
 
     private fun connectScanned(scanned: QrPairing) {

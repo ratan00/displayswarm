@@ -56,7 +56,11 @@ object AudioSettings {
  * `AudioTrack`. Two threads: one decodes (and conceals lost packets with
  * silence), one paces playback by blocking on the track.
  */
-class AudioPlayer(private val context: Context) : PhoneService {
+class AudioPlayer(
+    private val context: Context,
+    /** Sound from another phone: the "Host audio on this phone" switch is about the PC and does not apply. */
+    private val always: Boolean = false,
+) : PhoneService {
     override val name = "audio-player"
 
     override val features = Wire.FEATURE_AUDIO_OUT
@@ -84,8 +88,10 @@ class AudioPlayer(private val context: Context) : PhoneService {
     private var playbackOn = true
     private val prefs = context.applicationContext.getSharedPreferences(AppSettings.PREFS_NAME, Context.MODE_PRIVATE)
     private val prefsListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == AppSettings.KEY_AUDIO_OUT) playbackOn = AudioSettings.playbackEnabled(context)
+        if (key == AppSettings.KEY_AUDIO_OUT) playbackOn = wanted()
     }
+
+    private fun wanted() = always || AudioSettings.playbackEnabled(context)
 
     // -- multi-phone sync (see SyncAlign): 0 = off, play as soon as possible.
     @Volatile
@@ -117,7 +123,7 @@ class AudioPlayer(private val context: Context) : PhoneService {
 
     override fun onSessionStart(ctx: PhoneServiceContext) {
         running = true
-        playbackOn = AudioSettings.playbackEnabled(context)
+        playbackOn = wanted()
         prefs.registerOnSharedPreferenceChangeListener(prefsListener)
         clock = ctx.clock
         send = ctx.send

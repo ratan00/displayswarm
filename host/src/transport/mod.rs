@@ -211,33 +211,6 @@ impl NetGate {
     }
 }
 
-/// Whether this PC can host Wi-Fi Direct (P2P) connections.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WifiDirect {
-    Supported,
-    /// Not usable; the string says why, for the UI.
-    Unsupported(String),
-}
-
-/// Reads `nmcli -t -f DEVICE,TYPE device` output: a `wifi-p2p` device means
-/// NetworkManager can do P2P.
-pub fn parse_nmcli_devices(out: &str) -> WifiDirect {
-    if out.lines().any(|l| l.rsplit(':').next().map(str::trim) == Some("wifi-p2p")) {
-        WifiDirect::Supported
-    } else {
-        WifiDirect::Unsupported("no Wi-Fi Direct capable adapter (NetworkManager lists no wifi-p2p device)".into())
-    }
-}
-
-/// Feature detection only; a P2P connection flow is not implemented.
-pub fn wifi_direct_status() -> WifiDirect {
-    match std::process::Command::new("nmcli").args(["-t", "-f", "DEVICE,TYPE", "device"]).output() {
-        Ok(o) if o.status.success() => parse_nmcli_devices(&String::from_utf8_lossy(&o.stdout)),
-        Ok(_) => WifiDirect::Unsupported("NetworkManager did not answer".into()),
-        Err(_) => WifiDirect::Unsupported("NetworkManager (nmcli) is not installed".into()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,11 +227,5 @@ mod tests {
         let others: Vec<_> = (2..=7).map(|i| limit.claim(Some(std::net::IpAddr::from([10, 0, 0, i]))).unwrap()).collect();
         assert_eq!(others.len(), 6);
         assert!(limit.claim(Some(std::net::IpAddr::from([10, 0, 0, 99]))).is_none(), "eight in total");
-    }
-
-    #[test]
-    fn wifi_direct_needs_a_p2p_device() {
-        assert!(matches!(parse_nmcli_devices("wlan0:wifi\nlo:loopback\n"), WifiDirect::Unsupported(_)));
-        assert_eq!(parse_nmcli_devices("wlan0:wifi\np2p-dev-wlan0:wifi-p2p\n"), WifiDirect::Supported);
     }
 }

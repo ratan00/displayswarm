@@ -8,10 +8,8 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
-import android.os.PowerManager
 import android.util.Log
 
 /**
@@ -26,9 +24,7 @@ import android.util.Log
  */
 class SessionService : Service() {
     private var lastText = "Connected to the host"
-    private var wakeLock: PowerManager.WakeLock? = null
-    private var wifiLock: WifiManager.WifiLock? = null
-    private var lowLatencyLock: WifiManager.WifiLock? = null
+    private val locks by lazy { StreamLocks(this, "session") }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -52,12 +48,12 @@ class SessionService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        acquireLocks()
+        locks.acquire()
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
-        releaseLocks()
+        locks.release()
         super.onDestroy()
     }
 
@@ -102,44 +98,6 @@ class SessionService : Service() {
             .setContentIntent(open)
             .addAction(Notification.Action.Builder(null, "Disconnect", disconnect).build())
             .build()
-    }
-
-    private fun acquireLocks() {
-        if (wakeLock == null) {
-            wakeLock = getSystemService(PowerManager::class.java)
-                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "displayswarm:session").apply {
-                    setReferenceCounted(false)
-                    acquire()
-                }
-        }
-        if (wifiLock == null) {
-            @Suppress("DEPRECATION")
-            wifiLock = (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
-                .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "displayswarm:session").apply {
-                    setReferenceCounted(false)
-                    acquire()
-                }
-        }
-        // Android 10+: low-latency mode switches Wi-Fi power save off (and defers
-        // scans) while the app is in front. With power save on, the access point
-        // holds downstream packets between beacons and audio arrives in bursts;
-        // HIGH_PERF alone no longer does this on current Android.
-        if (lowLatencyLock == null && android.os.Build.VERSION.SDK_INT >= 29) {
-            lowLatencyLock = (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
-                .createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "displayswarm:low-latency").apply {
-                    setReferenceCounted(false)
-                    acquire()
-                }
-        }
-    }
-
-    private fun releaseLocks() {
-        try { wakeLock?.takeIf { it.isHeld }?.release() } catch (_: Exception) {}
-        try { wifiLock?.takeIf { it.isHeld }?.release() } catch (_: Exception) {}
-        try { lowLatencyLock?.takeIf { it.isHeld }?.release() } catch (_: Exception) {}
-        wakeLock = null
-        wifiLock = null
-        lowLatencyLock = null
     }
 
     companion object {

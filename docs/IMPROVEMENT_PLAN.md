@@ -30,6 +30,8 @@ reasoning and sources behind the finding numbers S1-S8, G1-G9 and F1-F10 used in
   Two phones at once share one pen/touch mapping there, so the last one wins.
 - **Android platform:** AGP 9.4, Gradle 9.8, Kotlin 2.5, `compileSdk` 36, own launcher icon, update check at
   most once a day, HEVC offered only with a hardware decoder that fits. Not run on a phone since.
+- **Phone-to-phone sound:** Android playback capture, Opus over sealed UDP, key in a scanned code. Both ends
+  tested against each other over loopback; capture and playback not run on a phone.
 - **CI:** tests on every push for the host, `lamco-pipewire` and Android, and a Windows type-check.
 
 ## Rules for new work
@@ -62,7 +64,7 @@ Owns `.github/`, `packaging/`, `host/dist/`, `host/src/daemon/diagnostics.rs` an
 | # | Item | Needs |
 |---|---|---|
 | M1 | **Run the merged Windows host.** Audio comes from `windows-host`, because that code ran on hardware. The November alternative, with the phone's microphone through a virtual cable, was dropped as untested; it is in commit `7970c39` if wanted. | A Windows PC |
-| M2 | **Try it on devices:** pairing code, file transfer, rotation, a weak Wi-Fi link, two phones at once, the release APK after the toolchain update, Extend on a real Sway and Hyprland. | A phone and a tablet |
+| M2 | **Try it on devices:** pairing code, file transfer, rotation, a weak Wi-Fi link, two phones at once, the release APK after the toolchain update, phone-to-phone sound (also with one phone as the hotspot, the screen off, Android 14 and 15), Extend on a real Sway and Hyprland. | A phone and a tablet |
 | M3 | **Release 0.4.0** once A-C, M1 and M2 are in. | M1, M2 |
 | N1 | **HEVC** for network sessions: `hevc_vaapi`/`nvenc`/`qsv`/`amf`, VPS/SPS/PPS handling, choice in `HelloAck`, fall back to H.264 when the encoder does not open. | A GPU with an HEVC encoder |
 | N2 | **Split `server.rs`** (4,700 lines) into accept, manager, session and pipeline. A pure move, once the streams above are merged. | A-C |
@@ -77,9 +79,7 @@ Owns `.github/`, `packaging/`, `host/dist/`, `host/src/daemon/diagnostics.rs` an
 
 ## Decisions for the maintainer
 
-1. **Bluetooth input mode:** `BluetoothHidInput` is written and tested but nothing opens it, and it costs
-   four permissions. Recommendation: remove it unless input without host software is a goal.
-2. **Wi-Fi Direct:** detection only, on both sides. Recommendation: remove it; a phone hotspot or USB
-   covers the case.
+None open.
 
 Decided: Google Play is not a goal for now, so `targetSdk` stays at 34 (2026-12-25).
+Bluetooth input mode and Wi-Fi Direct detection were removed, unused, with the four Bluetooth permissions (2026-12-25).
