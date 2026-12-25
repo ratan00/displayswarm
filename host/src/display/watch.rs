@@ -135,6 +135,12 @@ pub fn ownership_for(kind: &str, device_id: &str, baseline: Option<&Layout>) -> 
             let device_id = device_id.to_string();
             Some(Ownership::named(move |name| super::x11_virtual::is_owned_by(name, &device_id)))
         }
+        // Sway and Hyprland: likewise, the host made the headless output.
+        #[cfg(target_os = "linux")]
+        "sway" | "hyprland" => {
+            let device_id = device_id.to_string();
+            Some(Ownership::named(move |name| super::wlroots::is_owned_by(name, &device_id)))
+        }
         _ => {
             let _ = device_id;
             None

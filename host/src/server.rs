@@ -926,6 +926,8 @@ where
     #[cfg(target_os = "linux")]
     let _ = tokio::task::spawn_blocking(|| {
         recover_leftovers();
+        // A headless output left on Sway or Hyprland.
+        crate::display::wlroots::recover_leftovers();
         // An X11 virtual monitor (a RandR mode on a spare output) left lit.
         if crate::display::env::current_session() == crate::display::model::SessionType::X11 {
             crate::display::x11_virtual::recover_leftovers();

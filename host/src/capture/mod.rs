@@ -22,6 +22,9 @@ pub mod native;
 pub mod portal;
 #[cfg(target_os = "linux")]
 pub mod restore_token;
+// wlroots compositors: one named output, without the portal.
+#[cfg(target_os = "linux")]
+pub mod wlr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelFormat {
