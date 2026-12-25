@@ -1,0 +1,36 @@
+# Weekly updates. Minor and patch releases arrive together in one pull request
+# per directory; a major release gets its own, since it may need code changes.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /host
+    schedule:
+      interval: weekly
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: cargo
+    directory: /lamco-pipewire
+    schedule:
+      interval: weekly
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: gradle
+    directory: /client-android
+    schedule:
+      interval: weekly
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]
+
+  # Also moves the commit SHAs the workflows pin, with their version comments.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]
