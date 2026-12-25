@@ -1726,7 +1726,6 @@ pub struct PipeWirePortalCapturer {
     frame_count: u32,
 
     // Real capture components via xcap ScreenCast portal & PipeWire stream
-    monitor: Option<xcap::Monitor>,
     recorder: Option<xcap::VideoRecorder>,
     receiver: Option<std::sync::mpsc::Receiver<xcap::Frame>>,
     pending_init: Option<std::sync::mpsc::Receiver<Result<(xcap::VideoRecorder, std::sync::mpsc::Receiver<xcap::Frame>), String>>>,
@@ -1835,7 +1834,6 @@ impl PipeWirePortalCapturer {
             pipewire_node_id: Some(42),
             is_active: true,
             frame_count: 0,
-            monitor: Some(monitor),
             recorder,
             receiver,
             pending_init,

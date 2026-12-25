@@ -7,8 +7,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 root="$here/../.."
 ver="${1:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/host/Cargo.toml" | head -1)}"
 rel="$root/host/target/release"
-stage=$(mktemp -d)
-trap 'rm -rf "$stage"' EXIT
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+stage="$work/pkg"
 
 install -Dm755 "$rel/displayswarm" "$rel/displayswarm-hostd" -t "$stage/usr/bin/"
 install -Dm644 "$here/../displayswarm-hostd.service" -t "$stage/usr/lib/systemd/user/"
@@ -16,13 +17,19 @@ install -Dm644 "$here/../udev/70-displayswarm-aoa.rules" -t "$stage/usr/lib/udev
 install -Dm644 "$here/../displayswarm.desktop" -t "$stage/usr/share/applications/"
 install -Dm644 "$root/NOTICE" "$stage/usr/share/doc/displayswarm/NOTICE"
 
-# Dependencies come from the binaries' real shared-library needs.
-deps=$(cd "$stage" && dpkg-shlibdeps -O -e usr/bin/displayswarm -e usr/bin/displayswarm-hostd 2>/dev/null \
-    | sed 's/^shlibs:Depends=//' || true)
-deps=${deps:-libavcodec-dev, libx264-dev, libpipewire-0.3-0, libopus0}
-# The window toolkit loads this one at run time (dlopen), so shlibdeps cannot see
-# it; without it the window crashes at start on X11.
-deps="$deps, libxkbcommon-x11-0"
+# Dependencies come from the binaries' real shared-library needs. dpkg-shlibdeps
+# refuses to run without a debian/control in its working directory, so give it a
+# stub beside (not inside) the staged tree. If it fails the build fails: a guessed
+# list would install and then not start.
+mkdir "$work/debian"
+printf 'Source: displayswarm\n\nPackage: displayswarm\nArchitecture: amd64\n' > "$work/debian/control"
+shlibs=$(cd "$work" && dpkg-shlibdeps -O -e pkg/usr/bin/displayswarm -e pkg/usr/bin/displayswarm-hostd)
+deps=$(printf '%s\n' "$shlibs" | sed -n 's/^shlibs:Depends=//p')
+[ -n "$deps" ] || { echo "dpkg-shlibdeps reported no dependencies" >&2; exit 1; }
+# Loaded at run time (dlopen) by the window toolkit and the capture code, so
+# shlibdeps cannot see them; without libxkbcommon-x11 the window crashes on X11.
+deps="$deps, libxkbcommon-x11-0, libx11-6, libx11-xcb1, libxcursor1, libxext6, libxfixes3"
+deps="$deps, libxi6, libxrender1, libwayland-client0, libwayland-egl1, libegl1, libgl1"
 mkdir -p "$stage/DEBIAN"
 cat > "$stage/DEBIAN/control" <<CTL
 Package: displayswarm

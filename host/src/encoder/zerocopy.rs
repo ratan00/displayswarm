@@ -133,7 +133,10 @@ impl VaapiImport {
 
     /// An importer for frames like `g`, producing `dw`x`dh` NV12 surfaces on
     /// `va_device` (the encoder's device: surfaces must share its VADisplay).
-    pub fn new(va_device: *mut AVBufferRef, node: &str, g: &GpuFrame, dw: u32, dh: u32) -> Result<Self, BoxError> {
+    ///
+    /// # Safety
+    /// `va_device` must be a live VA-API `AVHWDeviceContext` reference.
+    pub unsafe fn new(va_device: *mut AVBufferRef, node: &str, g: &GpuFrame, dw: u32, dh: u32) -> Result<Self, BoxError> {
         let sw = sw_format(g.drm_format).ok_or_else(|| format!("DRM format {:#x} is not supported", g.drm_format))?;
         let mut this = Self {
             drm_device: ptr::null_mut(),

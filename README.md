@@ -37,6 +37,8 @@ Tested so far on one machine, so other GPUs and drivers may need fixes.
 
 ## Install
 
+From the next release on, downloads come with `SHA256SUMS`; check one with `sha256sum -c --ignore-missing SHA256SUMS`.
+
 Download the latest packages and the Android app from the **[Releases page](https://github.com/ratan00/displayswarm/releases)**:
 
 | Platform | File |
@@ -129,3 +131,5 @@ If DisplaySwarm is useful to you, please star the repo and tell others. More fix
 ## License
 
 GPL-3.0. Third-party notices are in [NOTICE](NOTICE).
+
+Security problems: see [SECURITY.md](SECURITY.md). Building and testing: [CONTRIBUTING.md](CONTRIBUTING.md).

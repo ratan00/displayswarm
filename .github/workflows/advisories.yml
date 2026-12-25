@@ -1,0 +1,44 @@
+name: advisories
+# Known vulnerabilities in the Rust dependencies (RustSec). Separate from ci.yml
+# on purpose: an advisory published overnight must not turn an unrelated push red,
+# so this runs weekly and when a manifest or lock file changes.
+# Unmaintained, unsound and yanked crates are printed but do not fail the run.
+# To accept an advisory that cannot be fixed, add it to .cargo/audit.toml with
+# the reason.
+on:
+  schedule:
+    - cron: '23 14 * * 1'
+  push:
+    branches: ['**']
+    paths:
+      - '**/Cargo.toml'
+      - '**/Cargo.lock'
+      - '.cargo/audit.toml'
+      - '.github/workflows/advisories.yml'
+  pull_request:
+    paths:
+      - '**/Cargo.toml'
+      - '**/Cargo.lock'
+      - '.cargo/audit.toml'
+      - '.github/workflows/advisories.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: '1.98.1'
+  CARGO_AUDIT_VERSION: '0.23.0'
+
+jobs:
+  audit:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: |
+          rustup toolchain install $RUST_TOOLCHAIN --profile minimal
+          cargo +$RUST_TOOLCHAIN install cargo-audit --version $CARGO_AUDIT_VERSION --locked
+      - run: cargo audit --file host/Cargo.lock
+      - run: cargo audit --file lamco-pipewire/Cargo.lock
+        if: success() || failure()

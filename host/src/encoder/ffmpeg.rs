@@ -628,7 +628,8 @@ impl FfmpegEncoder {
             self.zc = None;
         }
         if self.zc.is_none() {
-            match super::zerocopy::VaapiImport::new(self.inner.hw_device, &render_node(&self.cfg.device), g, self.cfg.width, self.cfg.height) {
+            // Safety: `inner.hw_device` is the live device of the codec open now.
+            match unsafe { super::zerocopy::VaapiImport::new(self.inner.hw_device, &render_node(&self.cfg.device), g, self.cfg.width, self.cfg.height) } {
                 Ok(z) => {
                     self.zc = Some(z);
                     self.zc_gen = self.inner_gen;

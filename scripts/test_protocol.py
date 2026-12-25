@@ -13,19 +13,36 @@ MAGIC_VIDEO = 0x564D5649 # "VMVI"
 MAGIC_INPUT = 0x564D494E # "VMIN"
 MAGIC_CONTROL = 0x564D4354 # "VMCT"
 
-def run_test_server(port=9999):
+CONNECT_TIMEOUT_S = 60
+HELLO_TIMEOUT_S = 10
+
+def run_test_server(port=9999, connect_timeout=CONNECT_TIMEOUT_S):
     print(f"[*] Starting test DisplaySwarm Host on 0.0.0.0:{port}...")
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.bind(("0.0.0.0", port))
     server.listen(1)
-    print(f"[+] Waiting for Android client connection on port {port}...")
+    print(f"[+] Waiting {connect_timeout:g} s for a client connection on port {port}...")
 
-    conn, addr = server.accept()
+    # Without a limit a phone that cannot reach this PC looks like a hang.
+    server.settimeout(connect_timeout)
+    try:
+        conn, addr = server.accept()
+    except socket.timeout:
+        server.close()
+        sys.exit(f"[-] No client connected within {connect_timeout:g} s. Check the address and port "
+                 f"the client uses, and that no firewall blocks TCP {port}.")
     print(f"[+] Android client connected from {addr}!")
 
     # 1. Read ClientHello
-    hello_data = conn.recv(12)
+    conn.settimeout(HELLO_TIMEOUT_S)
+    try:
+        hello_data = conn.recv(12)
+    except socket.timeout:
+        conn.close()
+        server.close()
+        sys.exit(f"[-] The client connected but sent no hello within {HELLO_TIMEOUT_S} s.")
+    conn.settimeout(None)
     if len(hello_data) == 12:
         magic, ptype, ver, width, height, refresh, codecs = struct.unpack(">IBBHHBB", hello_data)
         if magic == MAGIC_CONTROL and ptype == 1:
@@ -65,4 +82,5 @@ def run_test_server(port=9999):
 
 if __name__ == "__main__":
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 9999
-    run_test_server(port)
+    connect_timeout = float(sys.argv[2]) if len(sys.argv) > 2 else CONNECT_TIMEOUT_S
+    run_test_server(port, connect_timeout)

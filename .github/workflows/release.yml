@@ -5,23 +5,31 @@ on:
     tags: ['v*']
   workflow_dispatch:
 
+# The build jobs only read the repository; the release job alone may write.
+permissions:
+  contents: read
+
 # One toolchain for every job. Without this each container's rustup default
 # decides the compiler, so the same commit can build in one job and fail in
 # another. Keep in step with the version used locally.
 env:
   RUST_TOOLCHAIN: '1.98.1'
-  # Pinned BtbN FFmpeg build (GPL, shared DLLs) for the Windows host. BtbN prunes old
-  # autobuild tags after a while; when this 404s, pick a current tag whose asset is
-  # ffmpeg-n8.1*-win64-gpl-shared-8.1.zip and update both lines.
-  FFMPEG_WIN_TAG: 'autobuild-2026-10-27-18-38'
-  FFMPEG_WIN_ASSET: 'ffmpeg-n8.1.3-24-g92611900bb-win64-gpl-shared-8.1'
+  # Pinned BtbN FFmpeg build (GPL, shared DLLs) for the Windows host. BtbN keeps daily
+  # autobuild tags only briefly, so pin a month's last build (kept for two years). To
+  # move on, update all three lines; the hash is in that release's checksums.sha256.
+  FFMPEG_WIN_TAG: 'autobuild-2026-10-31-12-59'
+  FFMPEG_WIN_ASSET: 'ffmpeg-n8.1.3-27-g8dca1586f4-win64-gpl-shared-8.1'
+  FFMPEG_WIN_SHA256: '3adc00b67118a8c4bdd6624a000e139df283b1eeb8b126fcec4849bd5b778dd4'
 
 jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
   deb:
     runs-on: ubuntu-latest
     container: debian:trixie   # ffmpeg 7.x; ffmpeg's soname is baked into the package
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: |
           apt-get update
           apt-get install -y build-essential curl pkg-config clang libclang-dev dpkg-dev \
@@ -29,11 +37,13 @@ jobs:
             libpipewire-0.3-dev libopus-dev libxcb1-dev libx11-dev libfontconfig-dev \
             libgbm-dev libxkbcommon-dev libwayland-dev libudev-dev libssl-dev \
             libegl-dev
-          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain $RUST_TOOLCHAIN
+          sh scripts/install-rustup.sh "$RUST_TOOLCHAIN"
       - run: . "$HOME/.cargo/env" && cd host && cargo build --release --locked
       - run: packaging/debian/build-deb.sh
-      - uses: actions/upload-artifact@v4
-        with: { name: deb, path: '*.deb' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: deb
+          path: '*.deb'
 
   arch:
     runs-on: ubuntu-latest
@@ -44,7 +54,7 @@ jobs:
       # libglvnd, which mesa happens to depend on today, so name it explicitly
       # rather than relying on that transitive edge.
       - run: pacman -S --noconfirm --needed libglvnd
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: |
           # rustup and its toolchain land in root's home, and /root is not
           # readable by the builder, so the builder needs its own rustup.
@@ -52,14 +62,16 @@ jobs:
           # `su - builder` (with the dash) gives a login shell, so HOME and
           # PATH come from the builder's own profile and find cargo. It also starts in
           # the builder's home, so cd to the checkout by absolute path ($PWD expands here).
-          su - builder -c "curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain $RUST_TOOLCHAIN && cd $PWD/packaging/arch && makepkg -f --nodeps"
-      - uses: actions/upload-artifact@v4
-        with: { name: arch, path: 'packaging/arch/*.pkg.tar.zst' }
+          su - builder -c "sh $PWD/scripts/install-rustup.sh $RUST_TOOLCHAIN && cd $PWD/packaging/arch && makepkg -f --nodeps"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: arch
+          path: 'packaging/arch/*.pkg.tar.zst'
 
   appimage:
     runs-on: ubuntu-24.04   # 22.04's pipewire (0.3.48) is too old for libspa-sys
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: |
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config clang libclang-dev libfuse2t64 \
@@ -67,30 +79,24 @@ jobs:
             libpipewire-0.3-dev libopus-dev libxcb1-dev libx11-dev libfontconfig-dev \
             libgbm-dev libxkbcommon-dev libwayland-dev libudev-dev libssl-dev \
             libegl-dev
-          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain $RUST_TOOLCHAIN
+          sh scripts/install-rustup.sh "$RUST_TOOLCHAIN"
       - run: . "$HOME/.cargo/env" && cd host && cargo build --release --locked
       - run: packaging/appimage/build-appimage.sh
-      - uses: actions/upload-artifact@v4
-        with: { name: appimage, path: '*.AppImage' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: appimage
+          path: '*.AppImage'
 
   windows:
     runs-on: windows-latest   # MSVC is preinstalled
     defaults:
       run: { shell: pwsh }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install Rust
         run: |
           rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal
           rustup default $env:RUST_TOOLCHAIN
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            host/target
-          key: windows-cargo-${{ hashFiles('host/Cargo.lock') }}
-          restore-keys: windows-cargo-
       # bindgen (ffmpeg-sys-next) needs libclang. The runner image ships LLVM at
       # C:\Program Files\LLVM; the check fails early if an image update moves it.
       - name: Point the build at LLVM and FFmpeg
@@ -100,6 +106,8 @@ jobs:
           "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
           $dir = "$env:RUNNER_TEMP\ffmpeg"
           Invoke-WebRequest "https://github.com/BtbN/FFmpeg-Builds/releases/download/$env:FFMPEG_WIN_TAG/$env:FFMPEG_WIN_ASSET.zip" -OutFile "$env:RUNNER_TEMP\ffmpeg.zip"
+          # Its DLLs go into the zip we publish: refuse anything but the pinned file.
+          if ((Get-FileHash "$env:RUNNER_TEMP\ffmpeg.zip" -Algorithm SHA256).Hash -ne $env:FFMPEG_WIN_SHA256) { throw 'FFmpeg zip does not match FFMPEG_WIN_SHA256' }
           Expand-Archive "$env:RUNNER_TEMP\ffmpeg.zip" -DestinationPath $dir
           "FFMPEG_DIR=$dir\$env:FFMPEG_WIN_ASSET" >> $env:GITHUB_ENV
           # The test binaries load the FFmpeg DLLs at start-up.
@@ -111,15 +119,19 @@ jobs:
       - run: cargo test --locked --features encoders
         working-directory: host
       - run: packaging/windows/package.ps1
-      - uses: actions/upload-artifact@v4
-        with: { name: windows, path: 'DisplaySwarm-*-windows-x64.zip' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows
+          path: 'DisplaySwarm-*-windows-x64.zip'
 
   apk:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with: { distribution: temurin, java-version: '17' }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: temurin
+          java-version: '17'
       # An optimised release build signed with the one project key. The debug
       # build used before ran debuggable and unoptimised, and CI's throwaway debug
       # key changed every run, so no update could install over the last one.
@@ -135,16 +147,23 @@ jobs:
           echo "$DS_KEYSTORE_BASE64" | base64 -d > "$DS_KEYSTORE"
           cd client-android && ./gradlew assembleRelease
       - run: cp client-android/app/build/outputs/apk/release/app-release.apk DisplaySwarm-${GITHUB_REF_NAME#v}.apk
-      - uses: actions/upload-artifact@v4
-        with: { name: apk, path: '*.apk' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: apk
+          path: '*.apk'
 
   release:
-    needs: [deb, arch, appimage, windows, apk]
-    if: startsWith(github.ref, 'refs/tags/')
+    needs: [test, deb, arch, appimage, windows, apk]
+    # Only a pushed tag publishes; a manual run builds everything and stops here,
+    # even when it is started on a tag.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions: { contents: write }
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: { path: out, merge-multiple: true }
-      - uses: softprops/action-gh-release@v2
-        with: { files: out/* }
+      # Written outside out/ first so the list does not include itself.
+      - run: (cd out && sha256sum -- * > ../SHA256SUMS) && mv SHA256SUMS out/
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          files: out/*
