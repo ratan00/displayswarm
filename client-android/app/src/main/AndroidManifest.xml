@@ -34,6 +34,7 @@
             android:name=".SoundShareActivity"
             android:exported="false"
             android:launchMode="singleTop"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden"
             android:label="Phone-to-phone sound"
             android:theme="@style/Theme.DisplaySwarm.Settings" />
         <activity

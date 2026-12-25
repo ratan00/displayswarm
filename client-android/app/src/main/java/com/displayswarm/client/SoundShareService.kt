@@ -22,7 +22,6 @@ import android.os.Looper
 import android.os.Process
 import android.util.Log
 import androidx.annotation.RequiresApi
-import java.security.SecureRandom
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -30,14 +29,15 @@ import kotlinx.coroutines.flow.StateFlow
 sealed interface SoundShareState {
     /** [message] says why the last run ended, if it did not end by the user's hand. */
     data class Idle(val message: String? = null) : SoundShareState
-    data class Sharing(val code: String, val listeners: Int = 0) : SoundShareState
+    /** [music] is what the app itself plays, or null when it shares the sound of other apps. */
+    data class Sharing(val code: String, val listeners: Int = 0, val music: NowPlaying? = null) : SoundShareState
     data class Listening(val name: String, val connected: Boolean = false) : SoundShareState
 }
 
 /**
- * Phone-to-phone sound: either shares what this phone plays (Android 10's
- * playback capture, which needs the screen-capture consent) or plays another
- * phone's. A foreground service, so both carry on in the background. It has
+ * Phone-to-phone sound: shares music the app plays itself ([MusicPlayer]),
+ * shares what other apps play (Android 10's playback capture, which needs the
+ * screen-capture consent), or plays another phone's sound. A foreground service, so both carry on in the background. It has
  * nothing to do with a PC session and can run beside one.
  */
 class SoundShareService : Service() {
@@ -53,8 +53,16 @@ class SoundShareService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val music = run as? Music
+        if (intent?.action == ACTION_PLAY && music != null) {
+            // A second quick tap, sent before the player existed: not a reason to start over.
+            pending?.let { (tracks, index) -> music.player.play(tracks, index) }
+            pending = null
+            return START_NOT_STICKY
+        }
         end(null)
         when (intent?.action) {
+            ACTION_PLAY -> playMusic()
             ACTION_SHARE -> if (Build.VERSION.SDK_INT >= 29) share(intent)
             ACTION_LISTEN -> listen(intent.getStringExtra(EXTRA_LINK)?.let { SoundLink.parse(it) })
         }
@@ -111,7 +119,7 @@ class SoundShareService : Service() {
                 throw e
             }
             run = sharing
-            mutableState.value = SoundShareState.Sharing(sharing.link.toUri())
+            mutableState.value = SoundShareState.Sharing(sharing.broadcast.link.toUri())
             locks.acquire()
             sharing.start()
         } catch (e: Exception) {
@@ -120,12 +128,9 @@ class SoundShareService : Service() {
         }
     }
 
-    private class SoundShareException(message: String) : Exception(message)
-
     @RequiresApi(29)
     private inner class Sharing(private val projection: MediaProjection) : Run {
-        val link: SoundLink
-        private val sender: SoundSender
+        val broadcast: SoundBroadcast
         private val record: AudioRecord
         private val thread = Thread({ capture() }, "sound-share")
 
@@ -144,20 +149,16 @@ class SoundShareService : Service() {
                 record.release()
                 throw SoundShareException("This phone did not allow its sound to be captured.")
             }
-            val sockets = SoundSender.open(LocalNet.reachable())
-            if (sockets.isEmpty()) {
+            broadcast = try {
+                broadcast(this)
+            } catch (e: Exception) {
                 record.release()
-                throw SoundShareException("Connect both phones to the same Wi-Fi, or turn on this phone's hotspot and connect the other one to it.")
-            }
-            val key = ByteArray(SoundLink.KEY_LEN).also { SecureRandom().nextBytes(it) }
-            link = SoundLink(sockets.map { it.localAddress.hostAddress!! }, sockets.first().localPort, key, Build.MODEL ?: "Android")
-            sender = SoundSender(sockets, key) { n ->
-                update(this) { if (it is SoundShareState.Sharing) it.copy(listeners = n) else it }
+                throw e
             }
         }
 
         fun start() {
-            sender.start()
+            broadcast.start()
             thread.start()
         }
 
@@ -175,19 +176,15 @@ class SoundShareService : Service() {
                     AudioFormat.Builder().setSampleRate(AudioPlayer.SAMPLE_RATE)
                         .setChannelMask(AudioFormat.CHANNEL_IN_STEREO).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build()
                 )
-                .setBufferSizeInBytes(maxOf(min, FRAME * CHANNELS * 2 * 4))
+                .setBufferSizeInBytes(maxOf(min, SoundBroadcast.FRAME * SoundBroadcast.CHANNELS * 2 * 4))
                 .build()
         }
 
         private fun capture() {
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-            val encoder = OpusNative.encoderCreate(CHANNELS, BITRATE, voice = false)
             try {
-                if (encoder == 0L) throw IllegalStateException("no Opus encoder")
                 record.startRecording()
-                val pcm = ShortArray(FRAME * CHANNELS)
-                val packet = ByteArray(1300)
-                var seq = 0L
+                val pcm = ShortArray(SoundBroadcast.FRAME * SoundBroadcast.CHANNELS)
                 while (running) {
                     var got = 0
                     while (got < pcm.size && running) {
@@ -195,19 +192,14 @@ class SoundShareService : Service() {
                         if (n < 0) throw IllegalStateException("capture failed ($n)")
                         got += n
                     }
-                    if (!running) break
                     // Reading goes on with nobody listening, so the first one hears the present, not a backlog.
-                    if (!sender.hasListeners()) continue
-                    val n = OpusNative.encode(encoder, pcm, FRAME, packet)
-                    if (n > 0) sender.send(Wire.Message.Audio(Wire.MSG_AUDIO_FRAME, seq++, PhoneClock.nowUs(), CHANNELS, packet.copyOf(n)))
+                    if (running) broadcast.send(pcm)
                 }
             } catch (e: Exception) {
                 if (running) {
                     Log.w(TAG, "sound capture stopped", e)
                     ended(this, "Capturing this phone's sound stopped.")
                 }
-            } finally {
-                if (encoder != 0L) OpusNative.encoderDestroy(encoder)
             }
         }
 
@@ -217,9 +209,47 @@ class SoundShareService : Service() {
             try { record.stop() } catch (_: Exception) {}
             if (thread.isAlive) thread.join(1_000)
             record.release()
-            sender.close()
+            broadcast.close()
             projection.unregisterCallback(callback)
             projection.stop()
+        }
+    }
+
+    /** Opens the sending half for [r] and keeps the number of listeners in the state. */
+    private fun broadcast(r: Run) = SoundBroadcast { n ->
+        update(r) { if (it is SoundShareState.Sharing) it.copy(listeners = n) else it }
+    }
+
+    // -- the app's own music --------------------------------------------------------
+
+    private fun playMusic() {
+        try {
+            foregroundPlayback("Playing music for the phones that listen")
+            val (tracks, index) = pending ?: return
+            pending = null
+            val music = Music()
+            run = music
+            controls = music.player
+            mutableState.value = SoundShareState.Sharing(music.broadcast.link.toUri(), music = NowPlaying(tracks[index]))
+            locks.acquire()
+            music.broadcast.start()
+            music.player.play(tracks, index)
+        } catch (e: Exception) {
+            Log.w(TAG, "cannot play music", e)
+            end((e as? SoundShareException)?.message ?: "The music player could not start.")
+        }
+    }
+
+    private inner class Music : Run {
+        val broadcast = broadcast(this)
+        val player = MusicPlayer(this@SoundShareService, broadcast::send) { now ->
+            update(this) { if (it is SoundShareState.Sharing) it.copy(music = now) else it }
+        }
+
+        override fun close() {
+            controls = null
+            player.close()
+            broadcast.close()
         }
     }
 
@@ -227,9 +257,7 @@ class SoundShareService : Service() {
 
     private fun listen(link: SoundLink?) {
         try {
-            val n = notification("Playing another phone's sound")
-            if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
-            else startForeground(NOTIFICATION_ID, n)
+            foregroundPlayback("Playing another phone's sound")
         } catch (e: Exception) {
             Log.w(TAG, "could not go foreground", e)
             return
@@ -240,6 +268,12 @@ class SoundShareService : Service() {
         mutableState.value = SoundShareState.Listening(link.name)
         locks.acquire()
         listening.start()
+    }
+
+    private fun foregroundPlayback(text: String) {
+        val n = notification(text)
+        if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        else startForeground(NOTIFICATION_ID, n)
     }
 
     private inner class Listening(private val link: SoundLink) : Run {
@@ -299,15 +333,10 @@ class SoundShareService : Service() {
         private const val NOTIFICATION_ID = 42
         private const val ACTION_SHARE = "com.displayswarm.client.SOUND_SHARE"
         private const val ACTION_LISTEN = "com.displayswarm.client.SOUND_LISTEN"
+        private const val ACTION_PLAY = "com.displayswarm.client.SOUND_PLAY"
         private const val ACTION_STOP = "com.displayswarm.client.SOUND_STOP"
         private const val EXTRA_CONSENT = "consent"
         private const val EXTRA_LINK = "link"
-
-        private const val CHANNELS = 2
-        private const val BITRATE = 128_000
-
-        /** 20 ms: half the packets of the PC stream's 10 ms, kinder to a phone's Wi-Fi. */
-        private const val FRAME = AudioPlayer.SAMPLE_RATE / 50
 
         private val mutableState = MutableStateFlow<SoundShareState>(SoundShareState.Idle())
         val state: StateFlow<SoundShareState> = mutableState
@@ -319,6 +348,21 @@ class SoundShareService : Service() {
         fun share(context: Context, consent: Intent) = context.startForegroundService(
             Intent(context, SoundShareService::class.java).setAction(ACTION_SHARE).putExtra(EXTRA_CONSENT, consent)
         )
+
+        /** The songs for [ACTION_PLAY]: too many for an intent, and it is the same process. Main thread. */
+        private var pending: Pair<List<Track>, Int>? = null
+
+        /** The music player while it runs. Main thread. */
+        var controls: MusicPlayer? = null
+            private set
+
+        /** Plays [tracks] from [index] here and for everyone listening. Call with the app in front. */
+        fun play(context: Context, tracks: List<Track>, index: Int) {
+            // Another song on the same share: the listeners stay connected.
+            controls?.let { return it.play(tracks, index) }
+            pending = tracks to index
+            context.startForegroundService(Intent(context, SoundShareService::class.java).setAction(ACTION_PLAY))
+        }
 
         fun listen(context: Context, link: SoundLink) = context.startForegroundService(
             Intent(context, SoundShareService::class.java).setAction(ACTION_LISTEN).putExtra(EXTRA_LINK, link.toUri())

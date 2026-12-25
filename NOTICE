@@ -125,3 +125,16 @@ The Virtual Display Driver's control protocol was learned by reading that
 project's source (MIT) and observing what its companion app
 Virtual-Driver-Control sends. Virtual-Driver-Control's repository carries
 no licence; no code from it is in DisplaySwarm.
+
+
+4. Jetpack Media3 ExoPlayer (androidx/media)
+--------------------------------------------
+
+Status in this release: linked into the Android app, unmodified, to play music.
+Copyright (C) The Android Open Source Project. Licensed under the Apache
+License, Version 2.0: https://www.apache.org/licenses/LICENSE-2.0
+
+Songs come from Audius under the Audius Open Music License
+(https://audius.org/open-music-license.pdf) or the licence the artist chose;
+the station list comes from https://www.radio-browser.info. Neither is part of
+DisplaySwarm.

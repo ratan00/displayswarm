@@ -80,6 +80,8 @@ dependencies {
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.activity:activity-compose:1.13.1")
     implementation("androidx.input:input-motionprediction:1.0.1")
+    // Plays music for phone-to-phone sound: streams, radio and files.
+    implementation("androidx.media3:media3-exoplayer:1.11.2")
     // Scans the PC's pairing code. Decodes on the phone, no Play services needed.
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     testImplementation("junit:junit:4.13.2")

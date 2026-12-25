@@ -5,8 +5,10 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -36,13 +38,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.lifecycleScope
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.client.android.Intents
 import com.journeyapps.barcodescanner.BarcodeEncoder
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 
-/** Phone-to-phone sound: share this phone's, or scan another phone's code to hear it here. */
+/** Phone-to-phone sound: play music or share this phone's sound, or scan another phone's code to hear it here. */
 class SoundShareActivity : AppCompatActivity() {
     /** Why the last tap led nowhere; the service reports its own endings through its state. */
     private var problem by mutableStateOf<String?>(null)
@@ -65,6 +68,39 @@ class SoundShareActivity : AppCompatActivity() {
                 problem = "Allow the camera to scan the other phone's code."
         }
     }
+
+    private val files = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) SoundShareService.play(this, uris.map { Track(fileName(it), "", it.toString()) }, 0)
+    }
+
+    private val search = MusicSearch(lifecycleScope)
+
+    /** The file's name; also keeps the permission to read it, for when the music outlives this screen. */
+    private fun fileName(uri: Uri): String {
+        try {
+            contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        } catch (_: SecurityException) {
+            // Not every provider offers it; the file plays while this screen lives.
+        }
+        val name = try {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null }
+        } catch (_: Exception) {
+            null
+        }
+        return name?.substringBeforeLast('.')?.ifBlank { null } ?: "File"
+    }
+
+    private fun chooseFiles() {
+        // The system keeps a limited number of these; the last choice is no longer needed.
+        contentResolver.persistedUriPermissions.forEach {
+            try { contentResolver.releasePersistableUriPermission(it.uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: SecurityException) {}
+        }
+        files.launch(arrayOf("audio/*"))
+    }
+
+    @Composable
+    private fun Browser(current: Track?) =
+        MusicBrowser(search, current, ::chooseFiles) { list, i -> problem = null; SoundShareService.play(this, list, i) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -147,9 +183,10 @@ class SoundShareActivity : AppCompatActivity() {
     private fun Idle(message: String?) {
         (problem ?: message)?.let { Text(it, color = Scheme.primary) }
         Muted("Both phones need DisplaySwarm and the same Wi-Fi, or one connects to the other's hotspot. No PC is involved.")
+        Browser(null)
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Share this phone's sound", style = MaterialTheme.typography.titleMedium)
+                Text("Share the sound of other apps", style = MaterialTheme.typography.titleMedium)
                 if (SoundShareService.canShare) {
                     Muted("Music, videos and games playing here are also heard on the other phone. Android asks to record the screen; only the sound is used. Calls are never shared, and some apps do not allow their sound to be captured.")
                     Button(onClick = ::share) { Text("Share sound") }
@@ -161,7 +198,7 @@ class SoundShareActivity : AppCompatActivity() {
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Listen to another phone", style = MaterialTheme.typography.titleMedium)
-                Muted("Tap Share sound on the other phone, then scan the code it shows.")
+                Muted("Start music or tap Share sound on the other phone, then scan the code it shows.")
                 Button(onClick = ::scan) { Text("Scan code") }
             }
         }
@@ -169,6 +206,7 @@ class SoundShareActivity : AppCompatActivity() {
 
     @Composable
     private fun Sharing(state: SoundShareState.Sharing) {
+        state.music?.let { NowPlayingBar(it, SoundShareService.controls) }
         Text(
             when (state.listeners) {
                 0 -> "Waiting for a phone to scan this code"
@@ -183,6 +221,7 @@ class SoundShareActivity : AppCompatActivity() {
         Image(code, "Code for the other phone to scan", Modifier.size(280.dp), filterQuality = FilterQuality.None)
         Muted("On the other phone: DisplaySwarm > Phone-to-phone sound > Scan code. Up to ${SoundSender.MAX_LISTENERS} phones can listen. Anyone who scans this code hears this phone until you stop; the next share gets a new code.")
         Button(onClick = { SoundShareService.stop(this) }) { Text("Stop sharing") }
+        state.music?.let { Browser(it.track) }
     }
 
     @Composable
