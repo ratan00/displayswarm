@@ -81,6 +81,10 @@ lamco-pipewire = { path = "../lamco-pipewire", features = ["audio"] }
 pipewire = { version = "0.10", features = ["v0_3_33", "v0_3_57"] }
 # Phase 8: clipboard sync (Wayland data-control).
 wl-clipboard-rs = "0.9"
+# Sway and Hyprland: wlr-screencopy of the phone's headless output. Both are
+# already in the tree through xcap.
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 # Native Linux input injection via uinput/evdev and X11/XShm capture
 libc = "0.2"
 # Tray icon (StatusNotifierItem) in the daemon; async-io keeps it independent of tokio.

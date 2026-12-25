@@ -28,7 +28,9 @@ Use your Android phones or tablets as a second monitor/speaker for your Linux PC
 
 - COSMIC: partial(mirror only)
 - Windows 10/11 host: new, lightly tested (see [Windows](#windows))
-- Sway, Hyprland and other wlroots compositors: not supported yet
+- Sway: Extend creates a virtual output sized to the phone and removes it afterwards, with no screen-share dialog. Tested against a headless Sway 1.9 only, not with a phone. Phone as main screen is not available (Sway has no primary monitor)
+- Hyprland: the same through `hyprctl`, but never run on a real Hyprland yet
+- Other wlroots compositors: not supported yet
 
 Tested so far on one machine, so other GPUs and drivers may need fixes.
 

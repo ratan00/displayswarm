@@ -16,6 +16,8 @@ pub enum Desktop {
     Kde,
     Gnome,
     Cosmic,
+    Sway,
+    Hyprland,
     /// Any other desktop on an X11 session (Cinnamon, XFCE, MATE, ...).
     X11Generic,
     Windows,
@@ -28,6 +30,8 @@ impl Desktop {
             Desktop::Kde => "KDE Plasma",
             Desktop::Gnome => "GNOME",
             Desktop::Cosmic => "COSMIC",
+            Desktop::Sway => "Sway",
+            Desktop::Hyprland => "Hyprland",
             Desktop::X11Generic => "This X11 desktop",
             Desktop::Windows => "Windows",
             Desktop::Unknown => "This desktop",

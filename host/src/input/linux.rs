@@ -1618,6 +1618,40 @@ impl LinuxUinputInjector {
         }
     }
 
+    /// Scales coordinates into `region`'s part of the desktop, if the layout
+    /// can be read.
+    fn scale_into(&mut self, region: Option<crate::display::OutputRegion>) {
+        self.region = region.and_then(|r| crate::display::layout::current().desktop_bounds().map(|b| (r, b)));
+    }
+
+    /// Sway and Hyprland: map the pen and touch devices to the output at
+    /// `region`; scale into the desktop box if that cannot be done.
+    fn map_wlroots(&mut self, compositor: crate::display::wlroots::Compositor, region: Option<crate::display::OutputRegion>) {
+        use super::wlroots::{map_devices, Device};
+        use crate::display::wlroots::Cli;
+        let devices: Vec<Device> = [
+            (self.pen_file.is_some(), PEN_PRODUCT_ID, "DisplaySwarm Virtual Pen"),
+            (self.touch_file.is_some(), TOUCH_PRODUCT_ID, "DisplaySwarm Virtual Touchscreen"),
+        ]
+        .into_iter()
+        .filter(|d| d.0)
+        .map(|(_, product, name)| Device { vendor: WACOM_VENDOR_ID, product, name })
+        .collect();
+        let output = region.and_then(|r| {
+            let layout = crate::display::layout::current().snapshot().ok()?;
+            layout.outputs.into_iter().find(|o| o.region == Some(r)).map(|o| o.name)
+        });
+        self.region = None;
+        match map_devices(&Cli, compositor, &devices, output.as_deref()) {
+            Ok(()) if output.is_some() => log::info!("Pen and touch mapped to {output:?}"),
+            Ok(()) => self.scale_into(region),
+            Err(e) => {
+                log::warn!("Could not map pen and touch to the monitor ({e}); scaling into the desktop box");
+                self.scale_into(region);
+            }
+        }
+    }
+
     /// Resets the GNOME `output` keys this injector set.
     fn unmap_gnome(&mut self) {
         use super::gnome::{self, Kind};
@@ -1735,12 +1769,14 @@ impl InputInjector for LinuxUinputInjector {
                     if self.bind_kwin_output(region) { None } else { Some((region, std::time::Instant::now())) };
             }
             Desktop::Gnome => self.map_gnome(region),
+            Desktop::Sway => self.map_wlroots(crate::display::wlroots::Compositor::Sway, region),
+            Desktop::Hyprland => self.map_wlroots(crate::display::wlroots::Compositor::Hyprland, region),
             // No compositor API to bind the devices to a monitor: scale into
             // the region within the desktop when the layout is known, else leave
             // the whole desktop.
             _ => {
                 self.unmap_gnome();
-                self.region = region.and_then(|r| crate::display::layout::current().desktop_bounds().map(|b| (r, b)));
+                self.scale_into(region);
                 self.x11_target = None;
                 self.x11_retry = None;
                 self.x11_tries_left = 10;
