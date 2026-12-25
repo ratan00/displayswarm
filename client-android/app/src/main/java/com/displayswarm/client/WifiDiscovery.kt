@@ -1,10 +1,8 @@
 package com.displayswarm.client
 
 import android.content.Context
-import android.content.pm.PackageManager
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
-import android.net.wifi.p2p.WifiP2pManager
 import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -346,14 +344,5 @@ class WifiHosts(context: Context) {
         private const val KEY_KNOWN = "known_hosts"
         private const val KEY_AUTO = "auto_connect"
         private const val KEY_PLAIN = "plain_tcp_dev"
-    }
-}
-
-/** Wi-Fi Direct is hidden in the UI when this is false. */
-object WifiDirectSupport {
-    fun isSupported(context: Context): Boolean {
-        val pm = context.packageManager
-        return pm.hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT) &&
-            context.getSystemService(Context.WIFI_P2P_SERVICE) is WifiP2pManager
     }
 }
