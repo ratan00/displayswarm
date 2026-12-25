@@ -112,6 +112,54 @@ pub(crate) fn open_backend(
     }
 }
 
+/// What probing the chain found, for the debug report.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EncoderProbe {
+    /// The back end that opened, or "none".
+    pub chosen: String,
+    /// The back ends ahead of it in the chain, each with why it did not open.
+    pub refused: Vec<(String, String)>,
+    /// Those behind it, which the probe never needed.
+    pub not_tried: Vec<String>,
+}
+
+impl Backend {
+    fn name(self) -> &'static str {
+        match self {
+            Backend::Ffmpeg(name) => name,
+            Backend::X264 => "x264",
+        }
+    }
+}
+
+/// Opens the chain as [`create_default_encoder`] does, but keeps the reasons the
+/// back ends gave instead of only logging them. Opening hardware takes a moment.
+pub fn probe_default_encoder(width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> EncoderProbe {
+    probe_chain(&backend_chain(), |b| {
+        open_backend(b, width, height, fps, bitrate_kbps, None).map(|e| e.backend_name())
+    })
+}
+
+fn probe_chain(chain: &[Backend], mut open: impl FnMut(Backend) -> Result<String, BoxError>) -> EncoderProbe {
+    let mut out = EncoderProbe { chosen: "none".into(), ..Default::default() };
+    for (i, &b) in chain.iter().enumerate() {
+        match open(b) {
+            Ok(name) => {
+                log::info!("Video encoder backend: {name}");
+                out.chosen = name;
+                out.not_tried = chain[i + 1..].iter().map(|b| b.name().into()).collect();
+                return out;
+            }
+            Err(e) => {
+                log::info!("Encoder backend {b:?} unavailable: {e}");
+                out.refused.push((b.name().into(), e.to_string()));
+            }
+        }
+    }
+    log::error!("No H.264 encoder could be initialised");
+    out
+}
+
 /// Wraps the chosen backend and, if it fails at runtime (GPU reset, driver
 /// error), drops down the chain instead of ending the stream.
 struct AutoEncoder {
@@ -216,5 +264,31 @@ pub fn create_encoder(width: u32, height: u32, fps: u32, bitrate_kbps: u32, qp: 
             log::error!("No H.264 encoder could be initialised: {}", e);
             Box::new(FailedEncoder(e.to_string()))
         }
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    const CHAIN: [Backend; 3] = [Backend::Ffmpeg("h264_vaapi"), Backend::Ffmpeg("h264_nvenc"), Backend::X264];
+
+    #[test]
+    fn probe_records_why_each_earlier_back_end_was_refused() {
+        let found = probe_chain(&CHAIN, |b| match b {
+            Backend::Ffmpeg("h264_nvenc") => Ok("h264_nvenc".into()),
+            _ => Err("no render node".into()),
+        });
+        assert_eq!(found.chosen, "h264_nvenc");
+        assert_eq!(found.refused, [("h264_vaapi".to_string(), "no render node".to_string())]);
+        assert_eq!(found.not_tried, ["x264"]);
+    }
+
+    #[test]
+    fn probe_with_nothing_usable_says_none() {
+        let found = probe_chain(&CHAIN, |_| Err("no".into()));
+        assert_eq!(found.chosen, "none");
+        assert_eq!(found.refused.len(), 3);
+        assert!(found.not_tried.is_empty());
     }
 }

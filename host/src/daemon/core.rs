@@ -17,6 +17,9 @@ use crate::devices::{DeviceStore, Role};
 use crate::ipc::proto::*;
 use crate::server::{self, ServerConfig, SessionManager};
 
+/// How long the debug report waits for the system facts and checks.
+const REPORT_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// `(status, client)` lines the server reports.
 pub type StatusFn = Arc<dyn Fn(String, String) + Send + Sync>;
 pub type ServerFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
@@ -61,6 +64,8 @@ pub struct DaemonCore {
     server: Mutex<ServerRun>,
     stopped: Notify,
     encoder: Mutex<Option<String>>,
+    /// The start-up probe in full, for the debug report.
+    encoder_probe: Mutex<Option<crate::encoder::EncoderProbe>>,
     tray_mode: Mutex<String>,
     start_on_login: Mutex<bool>,
     watch: Mutex<DeviceWatch>,
@@ -122,6 +127,7 @@ impl DaemonCore {
             }),
             stopped: Notify::new(),
             encoder: Mutex::new(None),
+            encoder_probe: Mutex::new(None),
             tray_mode: Mutex::new("none".into()),
             start_on_login: Mutex::new(false),
             watch: Mutex::new(DeviceWatch::default()),
@@ -182,9 +188,10 @@ impl DaemonCore {
         let core = self.clone();
         tokio::task::spawn_blocking(move || {
             *lock(&core.start_on_login) = super::autostart::is_enabled();
-            let enc = super::diagnostics::probe_encoder();
-            log::info!("Encoder probe: {enc}");
-            *lock(&core.encoder) = Some(enc);
+            let probe = super::diagnostics::probe_encoder();
+            log::info!("Encoder probe: {}", probe.chosen);
+            *lock(&core.encoder) = Some(probe.chosen.clone());
+            *lock(&core.encoder_probe) = Some(probe);
             // What this desktop can do; the UI greys out the roles it cannot.
             core.manager.capabilities();
             core.emit_settings();
@@ -520,17 +527,42 @@ impl DaemonCore {
         let state = self.state();
         let encoder = state.encoder.clone();
         let tray = state.tray.clone();
-        let checks = tokio::task::spawn_blocking(move || super::diagnostics::run(encoder.as_deref(), &tray))
-            .await
-            .unwrap_or_default();
+        let collect = tokio::task::spawn_blocking(move || {
+            (super::diagnostics::system_info(), super::diagnostics::run(encoder.as_deref(), &tray))
+        });
+        // A wedged driver or bus must not keep the log from being copied.
+        let collected = tokio::time::timeout(REPORT_CHECK_TIMEOUT, collect).await;
         let mut out = String::new();
         out.push_str(&format!("DisplaySwarm {} (IPC protocol {})\n", state.version, state.protocol));
         out.push_str(&format!("Server: {} | {}\n", state.server.status, state.server.client_info));
         out.push_str(&format!("Listen: {} | Desktop backend: {} | Tray: {}\n", state.listen, state.desktop_backend, state.tray));
         out.push_str(&format!("Settings: {}\n", serde_json::to_string(&state.settings).unwrap_or_default()));
-        out.push_str("\n== Checks ==\n");
-        for c in checks {
-            out.push_str(&format!("[{:?}] {}: {}\n", c.status, c.name, c.detail));
+        match collected {
+            Ok(Ok((system, checks))) => {
+                out.push_str("\n== System ==\n");
+                for (label, value) in system {
+                    out.push_str(&format!("{label}: {value}\n"));
+                }
+                out.push_str("\n== Checks ==\n");
+                for c in checks {
+                    out.push_str(&format!("[{:?}] {}: {}\n", c.status, c.name, c.detail));
+                }
+            }
+            Ok(Err(e)) => out.push_str(&format!("\n== Checks ==\nfailed: {e}\n")),
+            Err(_) => out.push_str("\n== Checks ==\ntimed out\n"),
+        }
+        out.push_str("\n== Encoder ==\n");
+        match lock(&self.encoder_probe).as_ref() {
+            Some(p) => {
+                out.push_str(&format!("Chosen at start-up: {}\n", p.chosen));
+                for (name, why) in &p.refused {
+                    out.push_str(&format!("Refused {name}: {why}\n"));
+                }
+                if !p.not_tried.is_empty() {
+                    out.push_str(&format!("Not tried (an earlier one worked): {}\n", p.not_tried.join(", ")));
+                }
+            }
+            None => out.push_str("still probing\n"),
         }
         out.push_str("\n== Devices ==\n");
         for d in &state.devices {
@@ -543,13 +575,18 @@ impl DaemonCore {
                 d.state,
                 d.transport
             ));
+            // A session opens its own encoder, which may differ from the probe's.
+            if let Some(live) = &d.live {
+                out.push_str(&format!("  encoder in use: {}\n", live.encoder));
+            }
         }
         out.push_str("\n== Recent log ==\n");
         for l in self.logs.tail(300) {
             out.push_str(&l);
             out.push('\n');
         }
-        out
+        let home = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).ok();
+        out.lines().map(|l| super::diagnostics::redact(l, home.as_deref()) + "\n").collect()
     }
 }
 
@@ -618,6 +655,22 @@ mod tests {
         }
         let manager = SessionManager::new(store, server::Backends::default());
         DaemonCore::new(manager, fake_runner(), None, LogBuffer::new())
+    }
+
+    #[tokio::test]
+    async fn the_debug_report_names_the_system_and_leaks_no_pin() {
+        let core = core_with(&[]);
+        core.logs.push("12:00:00 INFO  PAIRING PIN: 493817 (valid 120 s)".into());
+        *lock(&core.encoder_probe) = Some(crate::encoder::EncoderProbe {
+            chosen: "x264".into(),
+            refused: vec![("h264_vaapi".into(), "no render node".into())],
+            not_tried: Vec::new(),
+        });
+        let report = core.debug_report().await;
+        assert!(!report.contains("493817"), "{report}");
+        for want in ["== System ==", "OS: ", "Chosen at start-up: x264", "Refused h264_vaapi: no render node", "PAIRING PIN [redacted]"] {
+            assert!(report.contains(want), "missing {want}: {report}");
+        }
     }
 
     fn device(id: &str, connected: bool, role: Option<&str>) -> DeviceInfo {
