@@ -96,7 +96,7 @@ evdev = "0.12"
 x11rb = { version = "0.13", features = ["randr", "xinput", "xfixes"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.58", features = [
+windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Display",
