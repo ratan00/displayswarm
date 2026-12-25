@@ -21,7 +21,7 @@ reasoning and sources behind the finding numbers S1-S8, G1-G9 and F1-F10 used in
 - **Pairing by code:** shown in the host window or by `displayswarm-hostd --pair-qr`, scanned in the app.
 - **File transfer** both ways, and **clipboard** on X11, GNOME (through Xwayland) and Windows.
 - **Windows, tried on a real PC before the merge:** PC audio (WASAPI loopback), GPU capture and encoding,
-  self-healing Extend, the USB accessory driver, the zip package.
+  self-healing Extend, the USB accessory driver. The zip package has never been built by CI.
 - **Windows, compiles but not run:** typing, tray, start on login, firewall, monitor layout, clipboard,
   file dialog. The merged whole has not run on Windows either.
 - **Slow links:** the encoder waits for the sender instead of forcing keyframes.
@@ -87,7 +87,7 @@ Owns `.github/`, `packaging/`, `host/dist/`, `host/src/daemon/diagnostics.rs` an
 | M2 | **Try it on devices:** pairing code, file transfer, rotation, a weak Wi-Fi link, two phones at once. | A phone and a tablet |
 | M3 | **Release 0.4.0** once A-C, M1 and M2 are in. | M1, M2 |
 | N1 | **HEVC** for network sessions: `hevc_vaapi`/`nvenc`/`qsv`/`amf`, VPS/SPS/PPS handling, choice in `HelloAck`, fall back to H.264 when the encoder does not open. | A GPU with an HEVC encoder |
-| N2 | **Split `server.rs`** (4,700 lines) into accept, manager, session and pipeline. A pure move, once the streams above are merged. | A-C | **Run the merged Windows host.** Audio comes from `windows-host`, because that code ran on hardware. The November alternative, with the phone's microphone through a virtual cable, was dropped as untested; it is in commit `7970c39` if wanted. | A Windows PC |
+| N2 | **Split `server.rs`** (4,700 lines) into accept, manager, session and pipeline. A pure move, once the streams above are merged. | A-C |
 
 ## Later
 
