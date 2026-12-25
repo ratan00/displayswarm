@@ -183,7 +183,7 @@ parking_lot = "0.12"
 
 # Low-level operations
 libc = "0.2"
-nix = { version = ">=0.30, <0.32", features = ["mman"] }
+nix = { version = ">=0.30, <0.33", features = ["mman"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["sync", "rt", "time", "macros", "rt-multi-thread"] }
