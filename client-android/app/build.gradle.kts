@@ -86,6 +86,8 @@ dependencies {
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.activity:activity-compose:1.8.2")
     implementation("androidx.input:input-motionprediction:1.0.0-beta05")
+    // Scans the PC's pairing code. Decodes on the phone, no Play services needed.
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     testImplementation("junit:junit:4.13.2")
     // The real org.json for unit tests; android.jar only has stubs there.
     testImplementation("org.json:json:20240303")

@@ -3,11 +3,14 @@
 //! The UI sends `{"id":N,"cmd":"wifi","op":"<name>","args":{...}}` and gets
 //! `{"kind":"wifi","data":<JSON>}` back. Ops:
 //!
-//! * `status`: `{status, detail, listen, pin, pin_secs, trusted}`.
+//! * `status`: `{status, detail, listen, pin, pin_secs, qr, trusted}`.
 //! * `start_pairing`: opens a PIN any phone may use for two minutes; returns
 //!   `{pin, valid_secs}`. The PIN also goes out as `Event::PairingPin`, so the
 //!   tray's notification shows it. A phone that asks to pair on its own gets a
 //!   PIN the same way, without this op.
+//! * `start_qr_pairing`: opens a one-time code for a phone to scan; returns
+//!   `{payload, valid_secs}`. The payload holds the secret, so it is only for
+//!   showing as a QR code and is never logged.
 //! * `cancel_pairing`, `list_trusted`, `revoke {device_id}`.
 //! * `open_firewall`: adds the listen port and mDNS to ufw/firewalld via `pkexec`
 //!   (shows polkit's dialog, so it can take as long as the user does).
@@ -16,7 +19,7 @@ use serde_json::{json, Value};
 
 use super::core::DaemonCore;
 use crate::transport::firewall;
-use crate::transport::pairing::PIN_TTL;
+use crate::transport::pairing::{PIN_TTL, QR_TTL};
 
 /// Handles one `wifi` request. Runs on the daemon's runtime; may be slow.
 pub async fn handle(core: &DaemonCore, op: &str, args: &Value) -> Result<Value, String> {
@@ -43,6 +46,7 @@ pub async fn handle(core: &DaemonCore, op: &str, args: &Value) -> Result<Value, 
                 "firewall": firewall::detect().map(|f| f.name()),
                 "pin": offer.as_ref().and_then(|o| o.pin.clone()),
                 "pin_secs": offer.as_ref().map(|o| o.remaining.as_secs()),
+                "qr": offer.as_ref().is_some_and(|o| o.qr),
                 "trusted": trusted(),
             }))
         }
@@ -53,6 +57,10 @@ pub async fn handle(core: &DaemonCore, op: &str, args: &Value) -> Result<Value, 
             // `open_pin_offer` has already sent `Event::PairingPin` through
             // the pairing listener.
             Ok(json!({ "pin": pin, "valid_secs": PIN_TTL.as_secs() }))
+        }
+        "start_qr_pairing" => {
+            let offer = core.session_manager().open_qr_offer(QR_TTL)?;
+            Ok(json!({ "payload": offer.payload, "valid_secs": offer.valid_for.as_secs() }))
         }
         "open_firewall" => {
             let port = core.state().settings.port;

@@ -687,6 +687,8 @@ export component MainWindow inherits Window {
     in-out property <string> wifi-detail: "";
     // Name of an active firewall (ufw/firewalld) that may block phones; "" if none.
     in-out property <string> wifi-firewall: "";
+    // The pairing code on offer; an empty image when there is none.
+    in-out property <image> pairing-qr;
 
     // -- diagnostics
     in-out property <[DiagRow]> diagnostics: [];
@@ -715,6 +717,8 @@ export component MainWindow inherits Window {
     callback setup-display();
     callback refresh-wifi();
     callback start-pairing();
+    callback start-qr-pairing();
+    callback cancel-pairing();
     callback set-video-quality(string, int);
     callback open-firewall();
 
@@ -1063,9 +1067,37 @@ export component MainWindow inherits Window {
                             text: "Pairing is off. Only use this on a network you trust.";
                             tint: Theme.warn;
                         }
+                        if root.pairing-qr.width > 0: HorizontalLayout {
+                            spacing: 16px;
+                            alignment: start;
+                            Image {
+                                source: root.pairing-qr;
+                                width: 232px;
+                                height: 232px;
+                                image-rendering: pixelated;
+                                accessible-role: image;
+                                accessible-label: "Pairing code";
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 10px;
+                                width: 220px;
+                                Text {
+                                    text: "In the DisplaySwarm app, tap \"Scan pairing code\" and point the camera here. The code works once and runs out after a few minutes.";
+                                    color: Theme.text;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                                HorizontalLayout {
+                                    alignment: start;
+                                    Button { text: "Close"; clicked => { root.cancel-pairing(); } }
+                                }
+                            }
+                        }
                         HorizontalLayout {
                             spacing: 8px;
                             alignment: start;
+                            Button { text: "Show pairing code"; primary: true; enabled: !root.skip-pairing; clicked => { root.start-qr-pairing(); } }
                             Button { text: "Pair a device (PIN)"; enabled: !root.skip-pairing; clicked => { root.start-pairing(); } }
                             Button { text: "Refresh"; clicked => { root.refresh-wifi(); } }
                         }

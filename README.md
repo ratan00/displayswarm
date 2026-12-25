@@ -61,6 +61,15 @@ sudo udevadm control --reload
 
 The rule only grants access to the logged-in user while the phone is plugged in, and does not affect the phone's normal (MTP) mode. If USB still does not connect, the host log (`journalctl --user -u displayswarm-hostd`) says "permission denied opening the phone".
 
+## Pairing over Wi-Fi
+
+A phone pairs once per PC. Either way needs you at both screens:
+
+- **Code:** on the PC open Settings > Wi-Fi > **Show pairing code**, then tap **Scan pairing code** in the app. The code carries the PC's certificate fingerprint and a one-time secret, works for one phone and runs out after 3 minutes. On a PC without a desktop, `displayswarm-hostd --pair-qr` prints it in the terminal.
+- **PIN:** pick the PC in the app's list and type the PIN the PC shows. The PIN is checked with SPAKE2, so it cannot be recovered from the network traffic.
+
+The connection is TLS, and the phone refuses a PC whose certificate changed. USB sessions do not pair: they need the cable and Android's accessory prompt. "Skip pairing" lets any device on the network see the screen and control the PC; leave it off unless you trust everyone on it.
+
 ## Screenshots
 
 The host window on the PC: connected devices on the left, the selected device's role, live stats and settings on the right. It follows the desktop's light or dark theme.
@@ -88,7 +97,7 @@ packaging/debian/build-deb.sh             # .deb
 packaging/appimage/build-appimage.sh      # AppImage
 ```
 
-Tests: `cargo test` in `host/`, `./gradlew testDebugUnitTest` in `client-android/`. Tagging `vX.Y.Z` builds and publishes every package through GitHub Actions.
+Tests: `cargo test` in `host/` and `lamco-pipewire/`, `./gradlew testDebugUnitTest` in `client-android/`. Every push runs them, and a type-check of the Windows host. Tagging `vX.Y.Z` builds and publishes every package through GitHub Actions.
 
 ## Help spread the word
 

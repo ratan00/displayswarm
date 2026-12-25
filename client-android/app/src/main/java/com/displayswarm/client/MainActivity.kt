@@ -16,6 +16,9 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.WindowManager
+import com.google.zxing.client.android.Intents
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
@@ -325,6 +328,51 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, ClientActions 
         }
     }
 
+    private val scanner = registerForActivityResult(ScanContract()) { result ->
+        val text = result.contents
+        if (text == null) {
+            // Back, or no camera permission.
+            ui.status = if (result.originalIntent?.hasExtra(Intents.Scan.MISSING_CAMERA_PERMISSION) == true) {
+                "Allow the camera to scan the pairing code, or pair with a PIN"
+            } else {
+                "No pairing code scanned"
+            }
+            return@registerForActivityResult
+        }
+        val qr = QrPairing.parse(text)
+        if (qr == null) {
+            ui.status = "That is not a DisplaySwarm pairing code"
+            return@registerForActivityResult
+        }
+        // The scanner covered this activity, so the video surface is gone and is
+        // recreated a moment after this result: surfaceCreated() connects then.
+        if (isSurfaceReady) connectScanned(qr) else pendingQr = qr
+    }
+
+    /** A scanned host waiting for the video surface. */
+    private var pendingQr: QrPairing? = null
+
+    /** What discovery saw when the scanner opened; it stops, and forgets, while this activity is covered. */
+    private var hostsBeforeScan: List<HostInfo> = emptyList()
+
+    override fun scanPairingCode() {
+        hostsBeforeScan = wifiHosts.hosts.value
+        scanner.launch(
+            ScanOptions()
+                .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                .setPrompt("Point the camera at the pairing code on the PC")
+                .setBeepEnabled(false)
+        )
+    }
+
+    private fun connectScanned(scanned: QrPairing) {
+        val qr = withDiscoveredAddress(scanned, hostsBeforeScan)
+        // A connection still waiting for a PIN from the same PC must not swallow this one.
+        networkClient?.stop()
+        networkClient = null
+        connectTcp(HostEntry(qr.hostName, qr.host, qr.port, "QR code"), wifiHosts.securityForQr(qr))
+    }
+
     override fun disconnect() {
         userDisconnected = true
         cancelReconnect()
@@ -514,7 +562,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, ClientActions 
     /** Wi-Fi discovery, remembered hosts and pairing (see WifiDiscovery.kt). */
     private val wifiHosts by lazy { WifiHosts(this) }
 
-    private fun connectTcp(host: HostEntry) {
+    /** [scanned]: the one-time security of a scanned pairing code, instead of what is remembered for [host]. */
+    private fun connectTcp(host: HostEntry, scanned: NetSecurity? = null) {
         // Ensure video decoder is ready before connecting, otherwise every frame
         // arrives with nowhere to go and the screen stays black with no error.
         if (!ensureDecoderReady()) {
@@ -549,7 +598,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, ClientActions 
             },
             onRoleChanged = { state -> runOnUiThread { showRole(state) } },
             // TLS + pairing, unless the dev switch asks for plain TCP.
-            security = if (wifiHosts.plainTcpForDev) null
+            security = if (scanned != null) scanned
+            else if (wifiHosts.plainTcpForDev) null
             else wifiHosts.securityFor(host.address.trim(), host.port, host.name, host.idPrefix) { hint -> PairingDialog.askPin(this, hint) }
         ).also { it.start() }
     }
@@ -703,6 +753,11 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, ClientActions 
         }
         aoaManager?.setVideoDecoder(videoDecoder)
 
+        pendingQr?.let { qr ->
+            pendingQr = null
+            connectScanned(qr)
+            return
+        }
         if (aoaManager?.isConnected() == false && aoaManager?.findConnectedAccessory() != null) {
             connectUsbAoa(null)
         }

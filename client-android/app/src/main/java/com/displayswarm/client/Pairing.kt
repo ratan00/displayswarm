@@ -24,7 +24,12 @@ data class QrPairing(
             if (!t.startsWith("displayswarm://pair?")) return null
             val q = t.substringAfter('?').split('&').mapNotNull {
                 val i = it.indexOf('=')
-                if (i < 0) null else it.substring(0, i) to URLDecoder.decode(it.substring(i + 1), "UTF-8")
+                val value = try {
+                    URLDecoder.decode(it.substring(i + 1), "UTF-8")
+                } catch (_: IllegalArgumentException) {
+                    return null // a bad % escape: anything can be in a scanned code
+                }
+                if (i < 0) null else it.substring(0, i) to value
             }.toMap()
             val fp = Pairing.fromHex(q["fp"] ?: return null)?.takeIf { it.size == 32 } ?: return null
             val secret = Pairing.fromHex(q["s"] ?: return null)?.takeIf { it.isNotEmpty() } ?: return null
@@ -58,6 +63,8 @@ class NetSecurity(
 
 /** The pre-Hello exchange with a host, mirroring `host/src/transport/pairing.rs`. */
 object Pairing {
+    const val QR_STALE = "This pairing code is no longer valid. Show a new one on the PC and scan it."
+
     private val CONTEXT = "displayswarm-pair-v1".toByteArray()
 
     fun proof(secret: ByteArray, fingerprint: ByteArray, deviceId: String): ByteArray {
@@ -114,6 +121,8 @@ object Pairing {
             request(Wire.PAIR_MODE_QR, proof(secret, fingerprint, security.deviceId))
             val r = response()
             if (r.status == Wire.PAIR_OK) return finish(r)
+            // Used up, run out, or replaced by a newer code; the host's texts are about PINs.
+            if (r.status == Wire.PAIR_WRONG || r.status == Wire.PAIR_DISABLED) throw PairingException(QR_STALE)
             throw PairingException(refusal(r))
         }
 

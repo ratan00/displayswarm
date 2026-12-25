@@ -238,7 +238,7 @@ impl DaemonCore {
 
     pub fn state(&self) -> StateInfo {
         let settings = self.settings();
-        let listen = match server::resolve_bind_addr(settings.port) {
+        let listen = match server::listen_addr(settings.port, crate::transport::NetworkConfig::default().insecure_tcp) {
             Ok(a) => a.to_string(),
             Err(e) => format!("invalid bind address: {e}"),
         };

@@ -92,6 +92,17 @@ class KnownHostStore(
     fun forget(fingerprintHex: String) = write(all().filter { it.fingerprintHex != fingerprintHex })
 }
 
+/**
+ * [qr] at the address where [found] shows the host with its certificate, else
+ * unchanged. The code names one address, and a PC with several networks (a VPN)
+ * may have named one this phone cannot reach; a discovered one works.
+ */
+fun withDiscoveredAddress(qr: QrPairing, found: List<HostInfo>): QrPairing {
+    val fp = Pairing.toHex(qr.fingerprint)
+    val h = found.firstOrNull { it.idPrefix.length >= 16 && fp.startsWith(it.idPrefix) } ?: return qr
+    return qr.copy(host = h.host, port = h.port)
+}
+
 /** The discovered host that should be connected to automatically, if any. */
 fun pickAutoConnect(found: List<HostInfo>, known: List<KnownHost>, enabled: Boolean): Pair<HostInfo, KnownHost>? {
     if (!enabled) return null

@@ -200,6 +200,19 @@ class PairingTest {
     }
 
     @Test
+    fun aStaleQrCodeSaysSoAndNeverAsksForAPin() = runBlocking {
+        for (status in listOf(Wire.PAIR_WRONG, Wire.PAIR_DISABLED)) {
+            val sec = NetSecurity("dev1", "Phone", qrSecret = byteArrayOf(1, 2), pinProvider = { fail(); null })
+            try {
+                Pairing.perform(reader(resp(status, "Wrong PIN. 2 attempt(s) left.")), {}, sec, fp)
+                fail()
+            } catch (e: PairingException) {
+                assertEquals(Pairing.QR_STALE, e.message)
+            }
+        }
+    }
+
+    @Test
     fun qrPairingUsesTheScannedSecret() = runBlocking {
         val writes = mutableListOf<ByteArray>()
         val sec = NetSecurity("dev1", "Phone", qrSecret = byteArrayOf(1, 2))
@@ -220,6 +233,24 @@ class PairingTest {
         assertArrayEquals(byteArrayOf(0, 0x11), q.secret)
         assertNull(QrPairing.parse("http://example.com"))
         assertNull(QrPairing.parse("displayswarm://pair?h=x&p=1&fp=abcd&s=00"))
+        assertNull("a bad escape is not a crash", QrPairing.parse("displayswarm://pair?h=%zz&p=9999&fp=$hex&s=0011"))
+        assertNull(QrPairing.parse("displayswarm://pair?novalue"))
+    }
+
+    @Test
+    fun aScannedHostUsesTheAddressDiscoverySeesForItsCertificate() {
+        val hex = "ab".repeat(32)
+        val q = QrPairing.parse("displayswarm://pair?h=10.8.0.2&p=9999&fp=$hex&s=0011&n=pc")!!
+        fun seen(address: String, port: Int, id: String) = HostInfo("pc", address, port, id, 2, true)
+        val other = seen("192.168.1.7", 9999, "cd".repeat(8))
+        val same = seen("192.168.1.5", 9998, "ab".repeat(8))
+        assertEquals(q, withDiscoveredAddress(q, listOf(other)))
+        // A host that announces no id (or a short one) is not a match.
+        assertEquals(q, withDiscoveredAddress(q, listOf(seen("192.168.1.9", 9999, ""))))
+        val found = withDiscoveredAddress(q, listOf(other, same))
+        assertEquals("192.168.1.5" to 9998, found.host to found.port)
+        assertArrayEquals(q.fingerprint, found.fingerprint)
+        assertArrayEquals(q.secret, found.secret)
     }
 
     @Test

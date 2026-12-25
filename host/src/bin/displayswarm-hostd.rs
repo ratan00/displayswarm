@@ -5,14 +5,41 @@
 //! Normally started by the systemd user unit or on demand by the UI.
 //!
 //! Options: `--socket PATH`, `--no-tray`, `--no-server` (do not start the
-//! server until asked), `--help`.
+//! server until asked), `--pair-qr` (print a pairing code from the daemon that is
+//! already running, for a PC without a screen to click on), `--help`.
 
 // A background program on Windows: no console window (it logs to a file there,
 // see `logging::init`). Run from a terminal it re-attaches to that console.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use displayswarm_host::daemon::{self, logging, DaemonOptions};
-use displayswarm_host::ipc::{default_socket_path, transport_at};
+use displayswarm_host::ipc::{default_socket_path, transport_at, IpcClient, Request, Response};
+
+/// Asks the running daemon for a one-time pairing code and prints it.
+fn print_pairing_code(socket: std::path::PathBuf) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
+    let reply = runtime.block_on(async {
+        let (client, _events) = IpcClient::connect(&*transport_at(socket))
+            .await
+            .map_err(|e| format!("the DisplaySwarm daemon is not running ({e})"))?;
+        client.request(Request::Wifi { op: "start_qr_pairing".into(), args: serde_json::Value::Null }).await
+    })?;
+    let Response::Wifi { data } = reply else { return Err(format!("unexpected reply: {reply:?}")) };
+    let payload = data["payload"].as_str().ok_or("the daemon sent no pairing code")?;
+    let code = displayswarm_host::transport::pairing::qr_text(payload)?;
+    let colour = std::io::IsTerminal::is_terminal(&std::io::stdout());
+    for line in code.lines() {
+        if colour {
+            // Black on white whatever the theme: on a dark terminal the code would
+            // come out inverted, which many scanners do not read.
+            println!("\x1b[38;5;16;48;5;231m{line}\x1b[0m");
+        } else {
+            println!("{line}");
+        }
+    }
+    println!("In the DisplaySwarm app, tap \"Scan pairing code\". Valid for {} seconds, for one phone.", data["valid_secs"]);
+    Ok(())
+}
 
 fn main() {
     #[cfg(windows)]
@@ -20,6 +47,7 @@ fn main() {
     let mut socket = default_socket_path();
     let mut tray = true;
     let mut start_server = None;
+    let mut pair_qr = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -29,11 +57,20 @@ fn main() {
             },
             "--no-tray" => tray = false,
             "--no-server" => start_server = Some(false),
+            "--pair-qr" => pair_qr = true,
             "-h" | "--help" => {
-                return println!("usage: displayswarm-hostd [--socket PATH] [--no-tray] [--no-server]");
+                return println!("usage: displayswarm-hostd [--socket PATH] [--no-tray] [--no-server] [--pair-qr]");
             }
             other => return eprintln!("unknown argument {other:?} (try --help)"),
         }
+    }
+
+    if pair_qr {
+        if let Err(e) = print_pairing_code(socket) {
+            eprintln!("displayswarm-hostd: {e}");
+            std::process::exit(1);
+        }
+        return;
     }
 
     let logs = logging::LogBuffer::new();

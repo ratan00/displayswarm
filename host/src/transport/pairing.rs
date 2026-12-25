@@ -68,6 +68,8 @@ pub const MAX_PAIR_FRAME: usize = 4096;
 pub const LOCKOUT: Duration = Duration::from_secs(30);
 /// How long a PIN requested by a phone stays valid.
 pub const PIN_TTL: Duration = Duration::from_secs(120);
+/// How long a QR code shown by the user stays valid.
+pub const QR_TTL: Duration = Duration::from_secs(180);
 /// Least time between two phone-triggered PINs.
 pub const PIN_REQUEST_GAP: Duration = Duration::from_secs(3);
 /// Requests read on one connection before the host hangs up.
@@ -255,7 +257,6 @@ enum OfferKind {
 }
 
 struct Offer {
-    kind: OfferKind,
     secret: Vec<u8>,
     expires: Instant,
     wrong: u32,
@@ -263,11 +264,14 @@ struct Offer {
 
 #[derive(Default)]
 struct State {
-    offer: Option<Offer>,
+    /// A PIN and a QR code can be on offer side by side: any phone on the network
+    /// can ask for a PIN, and that must not void the code the user is scanning.
+    pin: Option<Offer>,
+    qr: Option<Offer>,
     /// Every address is refused new offers until then (an offer was exhausted).
     locked_until: Option<Instant>,
     last_pin_request: Option<Instant>,
-    /// Wrong proofs per source address against the current offer.
+    /// Wrong proofs per source address since the newest offer was opened.
     peer_wrong: HashMap<Option<IpAddr>, u32>,
     /// Addresses locked out, until when.
     peer_locked: HashMap<Option<IpAddr>, Instant>,
@@ -275,9 +279,16 @@ struct State {
 
 impl State {
     /// A fresh offer: every address starts with a clean count.
-    fn set_offer(&mut self, offer: Offer) {
-        self.offer = Some(offer);
+    fn set_offer(&mut self, kind: OfferKind, offer: Offer) {
+        *self.offer(kind) = Some(offer);
         self.peer_wrong.clear();
+    }
+
+    fn offer(&mut self, kind: OfferKind) -> &mut Option<Offer> {
+        match kind {
+            OfferKind::Pin => &mut self.pin,
+            OfferKind::Qr => &mut self.qr,
+        }
     }
 
     fn peer_is_locked(&mut self, peer: Option<IpAddr>, now: Instant) -> bool {
@@ -290,12 +301,14 @@ impl State {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OfferInfo {
     pub pin: Option<String>,
+    /// A QR code is on offer (possibly beside the PIN).
     pub qr: bool,
+    /// How long the PIN is still valid; without one, the QR code.
     pub remaining: Duration,
 }
 
 pub struct QrOffer {
-    /// `displayswarm://pair?...`; encode as a QR code with [`qr_svg`] / [`qr_text`].
+    /// `displayswarm://pair?...`; encode as a QR code with [`qr_modules`] / [`qr_text`].
     pub payload: String,
     pub valid_for: Duration,
 }
@@ -404,20 +417,25 @@ impl PairingManager {
     pub fn pending_offer(&self) -> Option<OfferInfo> {
         let mut st = self.state();
         Self::expire(&mut st);
-        st.offer.as_ref().map(|o| OfferInfo {
-            pin: (o.kind == OfferKind::Pin).then(|| String::from_utf8_lossy(&o.secret).into_owned()),
-            qr: o.kind == OfferKind::Qr,
+        st.pin.as_ref().or(st.qr.as_ref()).map(|o| OfferInfo {
+            pin: st.pin.as_ref().map(|p| String::from_utf8_lossy(&p.secret).into_owned()),
+            qr: st.qr.is_some(),
             remaining: o.expires.saturating_duration_since(Instant::now()),
         })
     }
 
     pub fn close_offer(&self) {
-        self.state().offer = None;
+        let mut st = self.state();
+        st.pin = None;
+        st.qr = None;
     }
 
     fn expire(st: &mut State) {
-        if st.offer.as_ref().is_some_and(|o| o.expires <= Instant::now()) {
-            st.offer = None;
+        let now = Instant::now();
+        for kind in [OfferKind::Pin, OfferKind::Qr] {
+            if st.offer(kind).as_ref().is_some_and(|o| o.expires <= now) {
+                *st.offer(kind) = None;
+            }
         }
     }
 
@@ -429,7 +447,7 @@ impl PairingManager {
             return None;
         }
         let pin = random_pin();
-        st.set_offer(Offer { kind: OfferKind::Pin, secret: pin.clone().into_bytes(), expires: Instant::now() + ttl, wrong: 0 });
+        st.set_offer(OfferKind::Pin, Offer { secret: pin.clone().into_bytes(), expires: Instant::now() + ttl, wrong: 0 });
         drop(st);
         log::info!("PAIRING PIN: {pin} (valid {} s)", ttl.as_secs());
         self.emit(PairEvent::PinRequested { device_id: String::new(), device_name: String::new(), pin: pin.clone(), valid_for: ttl });
@@ -451,7 +469,7 @@ impl PairingManager {
             return None;
         }
         let secret = random_bytes::<16>();
-        st.set_offer(Offer { kind: OfferKind::Qr, secret: secret.to_vec(), expires: Instant::now() + ttl, wrong: 0 });
+        st.set_offer(OfferKind::Qr, Offer { secret: secret.to_vec(), expires: Instant::now() + ttl, wrong: 0 });
         drop(st);
         Some(QrOffer { payload: qr_payload(host_name, host_addr, port, fingerprint, &secret), valid_for: ttl })
     }
@@ -513,7 +531,7 @@ impl PairingManager {
         }
         // Empty credential: the phone asks for a PIN.
         if credential.is_empty() && kind == OfferKind::Pin {
-            if matches!(&st.offer, Some(o) if o.kind == OfferKind::Pin) {
+            if st.pin.is_some() {
                 return respond(PAIR_PIN_REQUIRED, "Enter the PIN shown on the PC", vec![], false, false);
             }
             if st.last_pin_request.is_some_and(|t| now.duration_since(t) < PIN_REQUEST_GAP) {
@@ -521,7 +539,7 @@ impl PairingManager {
             }
             let pin = random_pin();
             st.last_pin_request = Some(now);
-            st.set_offer(Offer { kind: OfferKind::Pin, secret: pin.clone().into_bytes(), expires: now + PIN_TTL, wrong: 0 });
+            st.set_offer(OfferKind::Pin, Offer { secret: pin.clone().into_bytes(), expires: now + PIN_TTL, wrong: 0 });
             drop(st);
             log::info!("PAIRING PIN for {device_name:?} ({device_id}): {pin}");
             self.emit(PairEvent::PinRequested {
@@ -533,22 +551,22 @@ impl PairingManager {
             return respond(PAIR_PIN_REQUIRED, "Enter the PIN shown on the PC", vec![], false, false);
         }
 
-        let Some(offer) = st.offer.as_mut().filter(|o| o.kind == kind) else {
+        let Some(offer) = st.offer(kind).as_mut() else {
             return respond(PAIR_DISABLED, "No pairing is in progress. Start pairing on the PC.", vec![], false, true);
         };
         if ct_eq(&proof(&offer.secret, fp, device_id), credential) {
-            st.offer = None;
+            *st.offer(kind) = None;
             drop(st);
             return self.pair(device_id, device_name, &[]);
         }
         offer.wrong += 1;
-        self.wrong_attempt(st, peer, now, device_id)
+        self.wrong_attempt(st, kind, peer, now, device_id)
     }
 
     /// Counts a wrong proof (the offer's count already raised) and answers it.
-    fn wrong_attempt(&self, mut st: std::sync::MutexGuard<'_, State>, peer: Option<IpAddr>, now: Instant, device_id: &str) -> Decision {
-        if st.offer.as_ref().is_some_and(|o| o.wrong >= MAX_OFFER_ATTEMPTS) {
-            st.offer = None;
+    fn wrong_attempt(&self, mut st: std::sync::MutexGuard<'_, State>, kind: OfferKind, peer: Option<IpAddr>, now: Instant, device_id: &str) -> Decision {
+        if st.offer(kind).as_ref().is_some_and(|o| o.wrong >= MAX_OFFER_ATTEMPTS) {
+            *st.offer(kind) = None;
             st.locked_until = Some(now + LOCKOUT);
             drop(st);
             self.emit(PairEvent::Failed { device_id: device_id.into(), reason: "too many wrong attempts".into() });
@@ -591,7 +609,7 @@ impl PairingManager {
         if st.peer_is_locked(peer, Instant::now()) {
             return Err(respond(PAIR_LOCKED, "Too many wrong PINs. Try again in a little while.", vec![], false, true));
         }
-        let Some(pin) = st.offer.as_ref().filter(|o| o.kind == OfferKind::Pin).map(|o| String::from_utf8_lossy(&o.secret).into_owned()) else {
+        let Some(pin) = st.pin.as_ref().map(|o| String::from_utf8_lossy(&o.secret).into_owned()) else {
             return Err(respond(PAIR_DISABLED, "No pairing is in progress. Start pairing on the PC.", vec![], false, true));
         };
         drop(st);
@@ -608,16 +626,16 @@ impl PairingManager {
         if st.peer_is_locked(peer, now) {
             return respond(PAIR_LOCKED, "Too many wrong PINs. Try again in a little while.", vec![], false, true);
         }
-        let Some(offer) = st.offer.as_mut().filter(|o| o.kind == OfferKind::Pin) else {
+        let Some(offer) = st.pin.as_mut() else {
             return respond(PAIR_DISABLED, "No pairing is in progress. Start pairing on the PC.", vec![], false, true);
         };
         if spake2::same(ca, &keys.confirm_a()) {
-            st.offer = None;
+            st.pin = None;
             drop(st);
             return self.pair(device_id, device_name, &keys.confirm_b());
         }
         offer.wrong += 1;
-        self.wrong_attempt(st, peer, now, device_id)
+        self.wrong_attempt(st, OfferKind::Pin, peer, now, device_id)
     }
 
     /// Runs the pre-Hello exchange on a fresh TLS stream. `Ok(device_id)` once
@@ -736,10 +754,19 @@ pub fn qr_payload(host_name: &str, host_addr: &str, port: u16, fp: &Fingerprint,
     format!("displayswarm://pair?h={}&p={port}&fp={}&s={}&n={}", pct(host_addr), fingerprint_hex(fp), hex(secret), pct(host_name))
 }
 
-/// The QR code as an SVG document.
-pub fn qr_svg(payload: &str) -> Result<String, String> {
+/// The QR code as a square of modules, quiet zone included: the width, then
+/// `width * width` cells row by row, `true` for dark.
+pub fn qr_modules(payload: &str) -> Result<(usize, Vec<bool>), String> {
+    // The light border scanners need around the code (ISO/IEC 18004).
+    const QUIET: usize = 4;
     let code = qrcode::QrCode::new(payload.as_bytes()).map_err(|e| e.to_string())?;
-    Ok(code.render::<qrcode::render::svg::Color>().min_dimensions(240, 240).quiet_zone(true).build())
+    let inner = code.width();
+    let width = inner + 2 * QUIET;
+    let mut cells = vec![false; width * width];
+    for (i, c) in code.to_colors().into_iter().enumerate() {
+        cells[(i / inner + QUIET) * width + i % inner + QUIET] = c == qrcode::Color::Dark;
+    }
+    Ok((width, cells))
 }
 
 /// The QR code as text (two rows per line, block characters) for terminals.
@@ -958,7 +985,30 @@ mod tests {
         let d = m.handle_request(&FP, PAIR_MODE_QR, "p", "P", &proof(&secret, &FP, "p"));
         assert!(d.accepted);
         assert!(qr_text(&qr.payload).unwrap().len() > 100);
-        assert!(qr_svg(&qr.payload).unwrap().contains("<svg"));
+        let (width, cells) = qr_modules(&qr.payload).unwrap();
+        assert_eq!(cells.len(), width * width);
+        assert!(cells[..4 * width].iter().all(|dark| !dark), "quiet zone");
+        assert!(cells[4 * width + 4..4 * width + 11].iter().all(|dark| *dark), "finder pattern");
+    }
+
+    #[test]
+    fn a_stranger_asking_for_a_pin_leaves_the_qr_code_valid() {
+        let m = PairingManager::in_memory();
+        let qr = m.open_qr_offer("pc", "10.0.0.2", 9999, &FP, Duration::from_secs(60)).unwrap();
+        let secret_hex = qr.payload.split("&s=").nth(1).unwrap().split('&').next().unwrap();
+        let secret: Vec<u8> = (0..32).step_by(2).map(|i| u8::from_str_radix(&secret_hex[i..i + 2], 16).unwrap()).collect();
+
+        m.handle_request(&FP, PAIR_MODE_PAKE, "stranger", "S", &[]);
+        let offer = m.pending_offer().unwrap();
+        assert!(offer.qr && offer.pin.is_some(), "both are on offer");
+
+        assert!(m.handle_request(&FP, PAIR_MODE_QR, "p", "P", &proof(&secret, &FP, "p")).accepted);
+        let offer = m.pending_offer().unwrap();
+        assert!(!offer.qr && offer.pin.is_some(), "the used code is gone, the PIN is not");
+        // One-time: the same code does not pair a second phone.
+        assert!(!m.handle_request(&FP, PAIR_MODE_QR, "q", "Q", &proof(&secret, &FP, "q")).accepted);
+        m.close_offer();
+        assert_eq!(m.pending_offer(), None);
     }
 
     #[test]

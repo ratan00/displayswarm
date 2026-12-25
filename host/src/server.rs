@@ -256,6 +256,8 @@ pub struct SessionManager {
     primary_owner: Mutex<Option<String>>,
     /// Pairing offers, PIN events and trusted phones for network connections.
     pairing: Arc<crate::transport::pairing::PairingManager>,
+    /// Where the running server takes phones over TLS; `None` while it does not.
+    net_endpoint: Mutex<Option<NetEndpoint>>,
     /// What the session supports, as of the last look (see [`Self::capabilities`]).
     caps_cache: Mutex<Option<(Instant, crate::display::model::Capabilities)>>,
 }
@@ -276,6 +278,22 @@ enum RegisterError {
     Full,
     /// A newer connection of the same device arrived while this one waited.
     Superseded,
+}
+
+/// The secured network listener of the running server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetEndpoint {
+    pub addr: SocketAddr,
+    pub fingerprint: crate::transport::tls::Fingerprint,
+}
+
+/// Clears [`SessionManager::net_endpoint`] when the server stops, however it stops.
+struct EndpointGuard(Arc<SessionManager>);
+
+impl Drop for EndpointGuard {
+    fn drop(&mut self) {
+        self.0.set_net_endpoint(None);
+    }
 }
 
 /// Held by a running session; removes it from the manager on drop.
@@ -312,6 +330,7 @@ impl SessionManager {
     ) -> Arc<Self> {
         Arc::new(Self {
             pairing,
+            net_endpoint: Mutex::new(None),
             store: Mutex::new(store),
             backends,
             sessions: Mutex::new(HashMap::new()),
@@ -386,6 +405,27 @@ impl SessionManager {
             DeviceStore::in_memory()
         });
         Self::new_with_pairing(store, Backends::default(), crate::transport::pairing::PairingManager::with_defaults())
+    }
+
+    fn set_net_endpoint(&self, endpoint: Option<NetEndpoint>) {
+        *self.net_endpoint.lock().unwrap_or_else(|e| e.into_inner()) = endpoint;
+    }
+
+    /// Opens a one-time QR pairing code that sends a phone to the running server.
+    pub fn open_qr_offer(&self, ttl: Duration) -> Result<crate::transport::pairing::QrOffer, String> {
+        let endpoint = *self.net_endpoint.lock().unwrap_or_else(|e| e.into_inner());
+        let endpoint = endpoint.ok_or("Start the server first; a phone cannot connect over Wi-Fi while it is stopped")?;
+        let ip = endpoint.addr.ip();
+        let host = if ip.is_unspecified() {
+            crate::transport::mdns::primary_ipv4().ok_or("This PC is not connected to a network")?.to_string()
+        } else if ip.is_loopback() {
+            return Err(format!("The server only listens on this PC ({BIND_ENV_VAR}); phones cannot reach it"));
+        } else {
+            ip.to_string()
+        };
+        self.pairing
+            .open_qr_offer(&host_name(), &host, endpoint.addr.port(), &endpoint.fingerprint, ttl)
+            .ok_or_else(|| "Pairing is locked after too many wrong attempts; try again in a little while".into())
     }
 
     /// Pairing state: open a PIN/QR offer, listen for PIN events, list or revoke
@@ -841,6 +881,21 @@ pub fn resolve_bind_addr(port: u16) -> Result<SocketAddr, String> {
     parse_bind_spec(&spec, port)
 }
 
+/// Where the TCP transport listens. The secured listener takes every interface
+/// unless `DISPLAYSWARM_BIND` is set, so phones can find it; the insecure one
+/// stays on loopback.
+pub fn listen_addr(port: u16, insecure_tcp: bool) -> Result<SocketAddr, String> {
+    let spec = std::env::var(BIND_ENV_VAR).unwrap_or_default();
+    listen_addr_for(&spec, port, insecure_tcp)
+}
+
+fn listen_addr_for(spec: &str, port: u16, insecure_tcp: bool) -> Result<SocketAddr, String> {
+    if !insecure_tcp && spec.trim().is_empty() {
+        return Ok(SocketAddr::from(([0, 0, 0, 0], port)));
+    }
+    parse_bind_spec(spec, port)
+}
+
 pub async fn run_server<F>(
     config: ServerConfig,
     status_callback: F,
@@ -881,21 +936,11 @@ where
     #[cfg(windows)]
     let _ = tokio::task::spawn_blocking(crate::display::windows_caps::recover_leftovers).await;
 
-    // Loopback by default. See the `parse_bind_spec` docs for the threat model:
-    // the TCP transport is completely unauthenticated and every input event it
-    // carries is injected into the real input stack, so listening on all
-    // interfaces hands remote control of the desktop to the whole LAN.
-    //
-    // The TCP transport is TLS + pairing unless the dev flag says otherwise. Only
+    // See the `parse_bind_spec` docs for the threat model. The TCP transport is TLS + pairing unless the dev flag says otherwise. Only
     // then is listening on the LAN by default sound: without DISPLAYSWARM_BIND set,
     // the secured listener takes every interface so phones can find it.
     let secure = !config.network.insecure_tcp;
-    let bind_unset = std::env::var(BIND_ENV_VAR).map(|v| v.trim().is_empty()).unwrap_or(true);
-    let addr = if secure && bind_unset {
-        SocketAddr::from(([0, 0, 0, 0], config.port))
-    } else {
-        resolve_bind_addr(config.port)?
-    };
+    let addr = listen_addr(config.port, config.network.insecure_tcp)?;
     let is_loopback = addr.ip().is_loopback();
     let gate: Option<Arc<NetGate>> = if secure {
         let identity = match config.network.config_dir.clone().or_else(crate::transport::tls::default_config_dir) {
@@ -953,6 +998,12 @@ where
     // instead, so a second instance fails loudly.
     socket.bind(addr)?;
     let listener = socket.listen(128)?;
+    // For the pairing code: a phone that scans it must find this listener.
+    let _endpoint = EndpointGuard(manager.clone());
+    if let Some(g) = &gate {
+        let addr = listener.local_addr().unwrap_or(addr);
+        manager.set_net_endpoint(Some(NetEndpoint { addr, fingerprint: g.identity.fingerprint() }));
+    }
     log::info!(
         "DisplaySwarm Server listening on TCP {} ({}) and polling for Native USB AOA",
         addr,
@@ -4431,6 +4482,77 @@ mod tests {
         phone_side.read_to_end(&mut out).await.unwrap();
         let beats = decode_stream(&out).iter().filter(|m| **m == Message::Heartbeat).count();
         assert!(beats >= 2, "{beats} heartbeats");
+    }
+
+    #[test]
+    fn test_only_the_secured_listener_is_open_to_the_network_by_default() {
+        let at = |spec: &str, insecure| listen_addr_for(spec, 9999, insecure).unwrap().to_string();
+        assert_eq!(at("", false), "0.0.0.0:9999");
+        assert_eq!(at("", true), "127.0.0.1:9999");
+        assert_eq!(at("loopback", false), "127.0.0.1:9999");
+        assert_eq!(at("all", true), "0.0.0.0:9999");
+    }
+
+    /// The pairing code sends the phone to the running server: the address, port
+    /// and certificate it carries are the listener's, and its secret pairs.
+    #[tokio::test]
+    async fn test_qr_code_for_the_running_listener_pairs_over_tls() {
+        use crate::protocol::wire::{PAIR_MODE_QR, PAIR_OK};
+        use crate::transport::pairing::proof;
+        use crate::transport::tls::{pinned_connector, Pin, TlsIdentity};
+
+        let manager = test_manager(&Arc::new(Probe::default()), None, true);
+        let ttl = Duration::from_secs(60);
+        assert!(manager.open_qr_offer(ttl).is_err(), "no server, no code");
+
+        let identity = TlsIdentity::generate("testhost").unwrap();
+        let gate = NetGate::new(identity, manager.pairing().clone()).unwrap();
+        let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let endpoint = NetEndpoint { addr: listener.local_addr().unwrap(), fingerprint: gate.identity.fingerprint() };
+        let running = EndpointGuard(manager.clone());
+        manager.set_net_endpoint(Some(endpoint));
+        let server = tokio::spawn(async move { gate.accept(listener.accept().await.unwrap().0).await.map(|(_, _, id)| id) });
+        // A machine without a network has no address to offer; the rest still holds.
+        let offer = match manager.open_qr_offer(ttl) {
+            Ok(o) => o,
+            Err(e) => {
+                assert!(e.contains("not connected to a network"), "{e}");
+                return;
+            }
+        };
+        let field = |k: &str| {
+            let q = offer.payload.split_once('?').unwrap().1;
+            q.split('&').find_map(|kv| kv.strip_prefix(&format!("{k}="))).unwrap().to_string()
+        };
+        assert_eq!(field("p"), endpoint.addr.port().to_string());
+        assert_eq!(field("fp"), crate::transport::tls::fingerprint_hex(&endpoint.fingerprint));
+        let hex = field("s");
+        let secret: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+
+        let tcp = tokio::net::TcpStream::connect(format!("{}:{}", field("h"), field("p"))).await.unwrap();
+        let name = rustls::pki_types::ServerName::try_from("displayswarm.local").unwrap();
+        let tls = pinned_connector(Pin::Fingerprint(endpoint.fingerprint)).unwrap().connect(name, tcp).await.unwrap();
+        let (r, mut w) = tokio::io::split(tls);
+        let mut r = MessageReader::new(r);
+        let request = Message::PairRequest {
+            mode: PAIR_MODE_QR,
+            device_id: "dev1".into(),
+            device_name: "Phone".into(),
+            credential: proof(&secret, &endpoint.fingerprint, "dev1"),
+        };
+        w.write_all(&request.encode()).await.unwrap();
+        match r.next().await.unwrap() {
+            Message::PairResponse { status, token, .. } => assert_eq!((status, token.len()), (PAIR_OK, 32)),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(manager.pairing().trusted_devices().len(), 1);
+
+        assert_eq!(server.await.unwrap().unwrap(), "dev1");
+
+        manager.set_net_endpoint(Some(NetEndpoint { addr: SocketAddr::from(([127, 0, 0, 1], 9999)), ..endpoint }));
+        assert!(manager.open_qr_offer(ttl).is_err(), "a phone cannot reach a loopback listener");
+        drop(running);
+        assert!(manager.net_endpoint.lock().unwrap().is_none(), "the endpoint goes with the server");
     }
 
     /// State strings never claim a connection before the hello.

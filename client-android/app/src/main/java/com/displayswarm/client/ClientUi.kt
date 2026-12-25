@@ -159,6 +159,8 @@ class ClientUiState(val settings: AppSettings) {
 interface ClientActions {
     fun connectHost(host: HostEntry)
     fun connectUsb()
+    /** Opens the camera to scan the pairing code the PC shows. */
+    fun scanPairingCode()
     fun disconnect()
     fun requestRole(role: Int)
     fun dismissChooser()
@@ -202,6 +204,7 @@ fun ClientUi(state: ClientUiState, actions: ClientActions) {
                     onManualHostChange = { state.manualHost = it },
                     onConnect = actions::connectHost,
                     onConnectUsb = actions::connectUsb,
+                    onScan = actions::scanPairingCode,
                     onSettings = { state.settingsOpen = true }
                 )
             } else {
@@ -235,6 +238,7 @@ fun ConnectScreen(
     onManualHostChange: (String) -> Unit,
     onConnect: (HostEntry) -> Unit,
     onConnectUsb: () -> Unit,
+    onScan: () -> Unit,
     onSettings: () -> Unit
 ) {
     Surface(Modifier.fillMaxSize(), color = Color(0xFF11111B)) {
@@ -270,6 +274,7 @@ fun ConnectScreen(
             }
             Column(Modifier.weight(1f).fillMaxHeight().padding(start = 12.dp, top = 24.dp, end = 24.dp, bottom = 24.dp)) {
                 Text("Wi-Fi hosts", style = MaterialTheme.typography.titleMedium)
+                FilledTonalButton(onClick = onScan, modifier = Modifier.padding(top = 8.dp)) { Text("Scan pairing code") }
                 if (hosts.isEmpty()) {
                     Text("No hosts found yet.", color = Color(0xFF6C7086), modifier = Modifier.padding(top = 8.dp))
                 }

@@ -46,6 +46,8 @@ enum UiMsg {
     Logs(Vec<String>),
     Report(String),
     Wifi(serde_json::Value),
+    /// A pairing code to show, and for how long it is valid.
+    PairingQr(String, Duration),
     Note(String),
 }
 
@@ -356,9 +358,37 @@ fn apply(ui: &MainWindow, msg: UiMsg) {
             ui.set_wifi_status(field("status").into());
             ui.set_wifi_detail(field("detail").into());
             ui.set_wifi_firewall(field("firewall").into());
+            // Scanned, cancelled or expired: a code that no longer works must not stay up.
+            if !v.get("qr").and_then(|x| x.as_bool()).unwrap_or(false) {
+                ui.set_pairing_qr(slint::Image::default());
+            }
         }
+        UiMsg::PairingQr(payload, valid) => match qr_image(&payload) {
+            Ok(image) => {
+                ui.set_pairing_qr(image);
+                // Ask again once it has run out, which takes the code down.
+                let weak = ui.as_weak();
+                slint::Timer::single_shot(valid + Duration::from_secs(1), move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.invoke_refresh_wifi();
+                    }
+                });
+            }
+            Err(e) => ui.set_banner(format!("Could not draw the pairing code: {e}").into()),
+        },
         UiMsg::Note(n) => ui.set_banner(n.into()),
     }
+}
+
+/// The pairing code as an image, one pixel per module (the window scales it up).
+fn qr_image(payload: &str) -> Result<slint::Image, String> {
+    let (width, cells) = displayswarm_host::transport::pairing::qr_modules(payload)?;
+    let mut buf = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(width as u32, width as u32);
+    for (pixel, dark) in buf.make_mut_slice().iter_mut().zip(cells) {
+        let v = if dark { 0 } else { 255 };
+        *pixel = slint::Rgb8Pixel::new(v, v, v);
+    }
+    Ok(slint::Image::from_rgb8(buf))
 }
 
 /// Copies through whichever clipboard tool exists; as a last resort writes the
@@ -443,6 +473,11 @@ async fn connection_loop(weak: Weak<MainWindow>, transport: Arc<dyn IpcTransport
                         *CLIENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(client.clone());
                         post(&weak, UiMsg::Link(None));
                         post(&weak, UiMsg::State(Box::new(state), true));
+                        // Paired phones and an active firewall, without waiting for "Refresh".
+                        let status = Request::Wifi { op: "status".into(), args: serde_json::Value::Null };
+                        if let Ok(Response::Wifi { data }) = client.request(status).await {
+                            post(&weak, UiMsg::Wifi(data));
+                        }
                     }
                     other => {
                         log::warn!("Unexpected reply to subscribe: {other:?}");
@@ -764,6 +799,27 @@ fn wire_callbacks(ui: &MainWindow) {
             call(&weak, Request::Wifi { op: "start_pairing".into(), args: serde_json::Value::Null }, |_| None)
         }
     });
+    ui.on_start_qr_pairing({
+        let weak = weak.clone();
+        move || {
+            call(&weak, Request::Wifi { op: "start_qr_pairing".into(), args: serde_json::Value::Null }, |r| match r {
+                Response::Wifi { data } => Some(UiMsg::PairingQr(
+                    data["payload"].as_str()?.to_string(),
+                    Duration::from_secs(data["valid_secs"].as_u64()?),
+                )),
+                _ => None,
+            })
+        }
+    });
+    ui.on_cancel_pairing({
+        let weak = weak.clone();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_pairing_qr(slint::Image::default());
+            }
+            call(&weak, Request::Wifi { op: "cancel_pairing".into(), args: serde_json::Value::Null }, |_| None);
+        }
+    });
     ui.on_open_firewall({
         let weak = weak.clone();
         move || {
@@ -860,10 +916,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     wire_callbacks(&ui);
 
     runtime.spawn(connection_loop(ui.as_weak(), transport, !standalone));
-    // The Wi-Fi section asks once at startup; the wireless work fills the answer.
-    let weak = ui.as_weak();
-    ui.invoke_refresh_wifi();
-    let _ = weak;
 
     ui.run()?;
 

@@ -13,10 +13,41 @@
 //! The fingerprint prefix is only a hint to recognise an already-paired host;
 //! the phone still pins the full fingerprint during TLS.
 
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+
 use super::tls::{fingerprint_hex, Fingerprint};
 use crate::protocol::wire::VERSION;
 
 pub const SERVICE_TYPE: &str = "_displayswarm._tcp.local.";
+
+/// This host's IPv4 addresses a phone could reach (no loopback, no link-local).
+fn lan_ipv4s() -> Vec<Ipv4Addr> {
+    let mut ips: Vec<Ipv4Addr> = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|i| !i.is_loopback())
+        .filter_map(|i| match i.ip() {
+            IpAddr::V4(v4) if !v4.is_link_local() => Some(v4),
+            _ => None,
+        })
+        .collect();
+    ips.dedup();
+    ips
+}
+
+/// The one address to print in a pairing code: the interface with the default
+/// route (not a container bridge), else any address on a network.
+pub fn primary_ipv4() -> Option<Ipv4Addr> {
+    // Connecting a UDP socket only looks up the route; nothing is sent.
+    // 192.0.2.1 is a documentation address (RFC 5737), so it is never local.
+    let routed = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+        .and_then(|s| s.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).and_then(|()| s.local_addr()))
+        .ok();
+    match routed.map(|a| a.ip()) {
+        Some(IpAddr::V4(ip)) if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() => Some(ip),
+        _ => lan_ipv4s().first().copied(),
+    }
+}
 
 /// The TXT key/value pairs for a host.
 pub fn txt_records(host_name: &str, fingerprint: &Fingerprint, pairing_required: bool) -> Vec<(String, String)> {
@@ -24,16 +55,7 @@ pub fn txt_records(host_name: &str, fingerprint: &Fingerprint, pairing_required:
     let name: String = host_name.chars().take(60).collect();
     // The IPv4 addresses, because Android's resolver may hand back only a link-local
     // IPv6 address, which cannot be connected to without its interface scope.
-    let mut ips: Vec<String> = if_addrs::get_if_addrs()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|i| !i.is_loopback())
-        .filter_map(|i| match i.ip() {
-            std::net::IpAddr::V4(v4) if !v4.is_link_local() => Some(v4.to_string()),
-            _ => None,
-        })
-        .collect();
-    ips.dedup();
+    let mut ips: Vec<String> = lan_ipv4s().iter().map(|ip| ip.to_string()).collect();
     ips.truncate(6);
     vec![
         ("ip".into(), ips.join(",")),

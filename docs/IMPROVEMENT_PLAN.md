@@ -2,6 +2,19 @@
 
 Reviewed at commit `61a15e1` (release 0.3.1), 2026-11-16.
 
+## Status (2026-12-25)
+
+| Item | State |
+|---|---|
+| S1 / F2 SPAKE2 PIN pairing, S2, S3, S4, S5, S6, S8 | Done |
+| F1 QR pairing | Done, except the `displayswarm://` deep link: a web page or another app could use it to send the phone to a stranger's PC, so only the in-app scanner takes a code. Not yet tried on a real phone. |
+| F3 File transfer, F4 clipboard on X11 and GNOME | Done |
+| F9 step 1 (CI) | Done: tests on every push. `clippy`, `fmt` and an advisory check are not part of it yet. |
+| F9 steps 2 to 4 (S7, release hardening) | Open |
+| 1.4 keyframe on every dropped frame | Done: the encoder waits for a slow link instead of encoding frames that are then dropped |
+| F8 Windows host | In progress; the `windows-host` branch holds separate, unmerged work that also implements Windows audio |
+| F5 HEVC, F6 wlroots, F7 (decide), F10 Android update | Open |
+
 ## How to read this
 
 - **Part 1** is what the review found, ordered by how much it matters.

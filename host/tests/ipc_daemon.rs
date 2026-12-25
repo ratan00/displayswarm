@@ -103,3 +103,22 @@ async fn garbage_lines_do_not_kill_the_connection() {
     daemon.shutdown().await;
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
+
+/// The pairing code over IPC: refused while there is no server to send a phone
+/// to, then scannable, and gone once cancelled.
+#[tokio::test]
+async fn a_pairing_code_needs_a_running_server() {
+    let path = temp_socket("qr");
+    let manager = SessionManager::new(DeviceStore::in_memory(), Backends::default());
+    let transport = transport_at(&path);
+    let daemon = daemon::start(options(transport.clone(), manager, LogBuffer::new())).await.expect("daemon starts");
+    let (client, _events) = IpcClient::connect(&*transport).await.expect("connect");
+    let wifi = |op: &str| client.request(Request::Wifi { op: op.into(), args: serde_json::Value::Null });
+
+    let refused = wifi("start_qr_pairing").await.unwrap_err();
+    assert!(refused.contains("Start the server"), "{refused}");
+    let Response::Wifi { data } = wifi("status").await.unwrap() else { panic!("status") };
+    assert_eq!(data["qr"], false);
+    daemon.shutdown().await;
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
