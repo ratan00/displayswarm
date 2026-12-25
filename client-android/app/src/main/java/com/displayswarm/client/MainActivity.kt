@@ -5,7 +5,6 @@ import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
-import android.media.MediaCodecList
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -101,6 +100,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, ClientActions 
             wifiHosts.hosts.collect { found ->
                 setWifiHosts(found.map { HostEntry(it.name, it.host, it.port, idPrefix = it.idPrefix) })
             }
+        }
+        lifecycleScope.launch {
+            wifiHosts.known.collect { k -> ui.knownHosts = k }
         }
         // A display should light up when it is plugged in, like a real monitor,
         // even if the phone is locked. The activity is shown above the keyguard
@@ -316,6 +318,14 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, ClientActions 
         if (hostConnector?.invoke(host) == true) return
         settings.lastHost = host.address
         connectTcp(host)
+    }
+
+    override fun forgetHost(host: KnownHost) {
+        wifiHosts.forget(host)
+    }
+
+    override fun forgetLastPinnedHost() {
+        if (wifiHosts.forgetLastPinned()) ui.status = "Forgot the saved PC. Connect again and enter the PIN to pair."
     }
 
     override fun connectUsb() {
@@ -638,7 +648,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, ClientActions 
             height = helloH,
             refreshMhz = displayRefreshMhz,
             densityDpi = reportedDensityDpi(),
-            codecs = Wire.CODEC_H264 or (if (hasHevcDecoder()) Wire.CODEC_HEVC else 0),
+            codecs = Wire.CODEC_H264 or (if (HevcSupport.available(helloW, helloH, displayRefreshMhz)) Wire.CODEC_HEVC else 0),
             // FEATURE_AUDIO_UDP: the host only offers it on network sessions.
             features = Wire.FEATURE_TOUCH or Wire.FEATURE_STYLUS or Wire.FEATURE_KEYBOARD or Wire.FEATURE_AUDIO_UDP or
                 PhoneServices.features(),
@@ -647,14 +657,6 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, ClientActions 
             deviceName = "${Build.MANUFACTURER} ${Build.MODEL}",
             appVersion = version ?: "dev"
         )
-    }
-
-    private fun hasHevcDecoder(): Boolean = try {
-        MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
-            !info.isEncoder && info.supportedTypes.any { it.equals("video/hevc", ignoreCase = true) }
-        }
-    } catch (_: Exception) {
-        false
     }
 
     private fun feedDecoder(frameType: Int, payload: ByteArray, timestampUs: Long) {

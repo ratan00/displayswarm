@@ -7,4 +7,5 @@
     <color name="vm_text">#CDD6F4</color>
     <color name="vm_text_muted">#A6ADC8</color>
     <color name="vm_accent">#B4BEFE</color>
+    <color name="ic_launcher_background">#1C71D8</color>
 </resources>

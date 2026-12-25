@@ -1326,6 +1326,8 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+ "wayland-client",
+ "wayland-protocols-wlr",
  "windows 0.58.0",
  "wl-clipboard-rs",
  "x11rb",

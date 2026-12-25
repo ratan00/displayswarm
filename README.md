@@ -27,8 +27,10 @@ Use your Android phones or tablets as a second monitor/speaker for your Linux PC
 ## Limited support
 
 - COSMIC: partial(mirror only)
-- Windows host: written, never tested
-- Sway, Hyprland and other wlroots compositors: not supported yet
+- Windows 10/11 host: new, lightly tested (see [Windows](#windows))
+- Sway: Extend creates a virtual output sized to the phone and removes it afterwards, with no screen-share dialog. Tested against a headless Sway 1.9 only, not with a phone. Phone as main screen is not available (Sway has no primary monitor)
+- Hyprland: the same through `hyprctl`, but never run on a real Hyprland yet
+- Other wlroots compositors: not supported yet
 
 Tested so far on one machine, so other GPUs and drivers may need fixes.
 
@@ -41,6 +43,7 @@ Download the latest packages and the Android app from the **[Releases page](http
 | Arch / CachyOS / Manjaro | `displayswarm-*.pkg.tar.zst` (`sudo pacman -U file`) |
 | Debian / Ubuntu | `displayswarm_*_amd64.deb` (`sudo apt install ./file`) |
 | Any Linux | `DisplaySwarm-*.AppImage` (`chmod +x` and run) |
+| Windows 10/11 (64-bit) | `DisplaySwarm-*-windows-x64.zip` (unzip and run `displayswarm.exe`) |
 | Android 8+ | `DisplaySwarm-*.apk` |
 
 The Android app checks the Releases page when you open its Settings and tells you when a newer version is out. It opens the download page; it never installs anything by itself.
@@ -69,6 +72,25 @@ A phone pairs once per PC. Either way needs you at both screens:
 - **PIN:** pick the PC in the app's list and type the PIN the PC shows. The PIN is checked with SPAKE2, so it cannot be recovered from the network traffic.
 
 The connection is TLS, and the phone refuses a PC whose certificate changed. USB sessions do not pair: they need the cable and Android's accessory prompt. "Skip pairing" lets any device on the network see the screen and control the PC; leave it off unless you trust everyone on it.
+
+## Windows
+
+Unzip `DisplaySwarm-*-windows-x64.zip` anywhere, keep the DLLs next to the `.exe` files and run `displayswarm.exe`; it starts the background host itself. Needs 64-bit Windows 10 (1903+) or 11. Nothing else to install; the zip carries FFmpeg's DLLs.
+
+- **Encoder:** the first one that opens wins: NVENC, then Intel Quick Sync, AMD AMF, Media Foundation, and software libx264 as the last resort. A current GPU driver gives the lowest latency.
+- **Firewall:** on Wi-Fi, Windows asks to allow `displayswarm-hostd.exe` the first time it listens. Allow it on private networks. USB needs no rule.
+- **Extend mode (optional):** the phone as an extra monitor needs the Virtual Display Driver, installed once: `winget install --id=VirtualDrivers.Virtual-Display-Driver -e`. Mirror works without it.
+- **Licence:** the zip bundles the GPL build of FFmpeg, so its licence text is included.
+
+Build from source (PowerShell; needs MSVC build tools, LLVM for bindgen, and the BtbN `win64-gpl-shared` FFmpeg build n8.1 unpacked somewhere):
+
+```powershell
+$env:FFMPEG_DIR = 'C:\deps\ffmpeg'                   # contains bin\, lib\, include\
+$env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
+$env:PATH = "$env:FFMPEG_DIR\bin;$env:PATH"          # so the exes find the DLLs when run from cargo
+cd host; cargo build --release                       # target\release\displayswarm.exe, displayswarm-hostd.exe
+cd ..; packaging\windows\package.ps1                 # the zip
+```
 
 ## Screenshots
 

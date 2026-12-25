@@ -8,10 +8,12 @@ pub mod convert;
 #[cfg(feature = "encoders")]
 pub mod ffmpeg;
 pub mod stream;
-#[cfg(feature = "encoders")]
+#[cfg(all(feature = "encoders", not(target_os = "windows")))]
 pub mod x264;
 #[cfg(all(feature = "encoders", target_os = "linux"))]
 pub mod zerocopy;
+#[cfg(all(feature = "encoders", target_os = "windows"))]
+pub mod zerocopy_win;
 
 #[cfg(all(test, feature = "encoders"))]
 mod bench;
@@ -53,7 +55,8 @@ pub(crate) fn check_frame(frame: &Frame, width: u32, height: u32) -> Result<(), 
         )
         .into());
     }
-    if frame.data.len() < (width as usize) * (height as usize) * 4 {
+    let need = if frame.format == crate::capture::PixelFormat::Nv12 { (width as usize) * (height as usize) * 3 / 2 } else { (width as usize) * (height as usize) * 4 };
+    if frame.data.len() < need {
         return Err(format!("frame buffer too small: {} bytes", frame.data.len()).into());
     }
     Ok(())
@@ -103,7 +106,11 @@ pub(crate) fn open_backend(
     #[cfg(feature = "encoders")]
     return Ok(match b {
         Backend::Ffmpeg(name) => Box::new(ffmpeg::FfmpegEncoder::try_new(name, w, h, fps, kbps, qp)?),
+        #[cfg(not(target_os = "windows"))]
         Backend::X264 => Box::new(x264::X264Encoder::try_new_with(w, h, fps, kbps, qp)?),
+        // No pkg-config x264 on Windows; the same encoder through ffmpeg.
+        #[cfg(target_os = "windows")]
+        Backend::X264 => Box::new(ffmpeg::FfmpegEncoder::try_new(ffmpeg::LIBX264, w, h, fps, kbps, qp)?),
     });
     #[cfg(not(feature = "encoders"))]
     {

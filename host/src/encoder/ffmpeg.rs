@@ -28,7 +28,18 @@ pub const HW_BACKENDS: &[&str] = &["h264_vaapi", "h264_qsv", "h264_nvenc", "h264
 #[cfg(target_os = "windows")]
 pub const HW_BACKENDS: &[&str] = &["h264_nvenc", "h264_qsv", "h264_amf", "h264_mf"];
 
+/// Software x264 through libavcodec: the last fallback on Windows, where the
+/// direct `x264` backend has no library to link (see `encoder::open_backend`).
+/// Same settings as `x264.rs`: `superfast`/`zerolatency`, no scenecut IDRs,
+/// SPS/PPS in front of every IDR.
+pub const LIBX264: &str = "libx264";
+
 const VAAPI_COMPRESSION_LEVEL: i32 = 4;
+
+#[cfg(target_os = "windows")]
+type HwFrames = super::zerocopy_win::D3d11Hw;
+#[cfg(not(target_os = "windows"))]
+type HwFrames = ();
 
 pub(super) fn av_err(code: c_int) -> String {
     let mut buf = [0i8; 128];
@@ -56,7 +67,7 @@ struct Config {
     bitrate_kbps: u32,
     /// VA-API render node, if the backend needs one.
     device: Option<String>,
-    /// Try VDEnc low-power mode (VA-API only); falls back to the full encoder if it is refused.
+    /// Try VDEnc low-power mode (VA-API and QSV); falls back to the full encoder if it is refused.
     low_power: bool,
     /// Constant quality at this QP instead of CBR (wired links).
     qp: Option<u32>,
@@ -74,13 +85,24 @@ fn private_options(cfg: &Config) -> Vec<(&'static str, String)> {
             }
             o
         }
-        "h264_qsv" => vec![
-            ("async_depth", "1"),
-            ("preset", "veryfast"),
-            ("look_ahead", "0"),
-            ("forced_idr", "1"),
-            ("profile", "high"),
-        ],
+        "h264_qsv" => {
+            let mut o = vec![
+                ("async_depth", "1"),
+                ("preset", "veryfast"),
+                ("look_ahead", "0"),
+                // Hint for the driver's rate control; older runtimes reject it (ignored).
+                ("scenario", "displayremoting"),
+                ("forced_idr", "1"),
+                ("profile", "high"),
+            ];
+            // VDEnc: the fixed-function encoder. The full encoder runs its motion
+            // search on the shader cores the compositor draws with, which makes
+            // the whole desktop stutter on an integrated GPU.
+            if cfg.low_power {
+                o.push(("low_power", "1"));
+            }
+            o
+        }
         "h264_nvenc" => vec![
             ("preset", "p3"),
             ("tune", "ull"),
@@ -102,6 +124,12 @@ fn private_options(cfg: &Config) -> Vec<(&'static str, String)> {
             ("scenario", "display_remoting"),
             ("hw_encoding", "1"),
         ],
+        LIBX264 => vec![
+            ("preset", "superfast"),
+            ("tune", "zerolatency"),
+            ("profile", "high"),
+            ("x264-params", "scenecut=0:repeat-headers=1:annexb=1:aud=0"),
+        ],
         _ => vec![],
     }
     .into_iter()
@@ -122,6 +150,8 @@ fn private_options(cfg: &Config) -> Vec<(&'static str, String)> {
                 o.push(("qp_i", qp.clone()));
                 o.push(("qp_p", qp));
             }
+            // CRF like x264.rs; the bitrate cap is set on the context in `Inner::open`.
+            LIBX264 => o.push(("crf", qp)),
             // QSV takes global_quality with the qscale flag (see `Inner::open`);
             // Media Foundation keeps CBR.
             _ => {}
@@ -157,6 +187,11 @@ impl Drop for Inner {
 
 impl Inner {
     fn open(cfg: &Config) -> Result<Self, BoxError> {
+        Self::open_with(cfg, None)
+    }
+
+    /// `hw`: take Direct3D 11 frames from the zero-copy importer (QSV on Windows).
+    fn open_with(cfg: &Config, hw: Option<&HwFrames>) -> Result<Self, BoxError> {
         let name = CString::new(cfg.codec).unwrap();
         // Safety: plain libavcodec setup; every pointer is checked before use and
         // `Inner::drop` releases whatever was created if we bail out part-way.
@@ -196,6 +231,12 @@ impl Inner {
                         c.flags |= AV_CODEC_FLAG_QSCALE as c_int;
                         c.global_quality = (qp as i32) * FF_QP2LAMBDA as i32;
                     }
+                    if cfg.codec == LIBX264 {
+                        // Capped CRF, as x264.rs: a burst of motion cannot outrun USB 2.
+                        let cap = super::WIRED_MAX_KBPS as i64 * 1000;
+                        c.rc_max_rate = cap;
+                        c.rc_buffer_size = ((cap * VBV_FRAMES as i64) / fps as i64).max(1) as i32;
+                    }
                 }
                 _ => {
                     c.bit_rate = bitrate;
@@ -213,7 +254,9 @@ impl Inner {
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(VAAPI_COMPRESSION_LEVEL);
             }
-            c.thread_count = 1; // hardware encoders do not benefit from frame threads
+            // Hardware encoders do not benefit from frame threads; x264 uses sliced
+            // threads under `zerolatency`, one per physical core as in x264.rs.
+            c.thread_count = if cfg.codec == LIBX264 { num_cpus::get_physical().max(1) as i32 } else { 1 };
             // VUI colour description; must match convert.rs.
             c.color_primaries = AVColorPrimaries::AVCOL_PRI_BT709;
             c.color_trc = AVColorTransferCharacteristic::AVCOL_TRC_BT709;
@@ -250,7 +293,20 @@ impl Inner {
                 c.hw_frames_ctx = av_buffer_ref(this.hw_frames);
                 c.pix_fmt = AVPixelFormat::AV_PIX_FMT_VAAPI;
             } else {
-                c.pix_fmt = AVPixelFormat::AV_PIX_FMT_NV12;
+                #[cfg(target_os = "windows")]
+                if let Some(hw) = hw {
+                    // Zero-copy QSV: Direct3D 11 NV12 textures derived to QSV surfaces.
+                    c.hw_frames_ctx = hw.frames_ref();
+                    c.hw_device_ctx = hw.device_ref();
+                    c.pix_fmt = AVPixelFormat::AV_PIX_FMT_QSV;
+                } else {
+                    c.pix_fmt = AVPixelFormat::AV_PIX_FMT_NV12;
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let _ = hw;
+                    c.pix_fmt = AVPixelFormat::AV_PIX_FMT_NV12;
+                }
             }
 
             for (k, v) in private_options(cfg) {
@@ -320,8 +376,8 @@ impl Inner {
         }
     }
 
-    /// Encodes a picture already in a VA surface (zero-copy capture).
-    #[cfg(target_os = "linux")]
+    /// Encodes a picture already in a hardware surface (zero-copy capture).
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     fn encode_surface(&mut self, surface: *mut AVFrame, pts: i64, force_idr: bool) -> Result<Vec<(Vec<u8>, bool)>, BoxError> {
         // Safety: `surface` is a live VA-API frame on this encoder's VADisplay.
         unsafe {
@@ -388,6 +444,24 @@ pub struct FfmpegEncoder {
     inner_gen: u64,
     #[cfg(target_os = "linux")]
     zc_gen: u64,
+    /// Zero-copy QSV encoder (Direct3D 11 frames), built on the first GPU frame.
+    #[cfg(target_os = "windows")]
+    wzc: Option<WinZc>,
+    /// Bumped with `inner_gen`; `wzc` follows the config it was opened with.
+    #[cfg(target_os = "windows")]
+    wzc_gen: u64,
+    /// For the CPU copy of a GPU frame when zero-copy fails mid-stream.
+    #[cfg(target_os = "windows")]
+    scaler: crate::capture::scale::Scaler,
+}
+
+/// The zero-copy pipeline on Windows: a second QSV context that takes
+/// Direct3D 11 frames, and the video processor feeding it.
+#[cfg(target_os = "windows")]
+struct WinZc {
+    // Field order matters: the codec goes before the pools it reads.
+    inner: Inner,
+    import: super::zerocopy_win::D3d11Import,
 }
 
 // Safety: the codec context and buffers are owned exclusively by this struct and
@@ -434,7 +508,7 @@ impl FfmpegEncoder {
         let mut last_err: BoxError = "no device".into();
         for device in candidate_devices(codec) {
             for low_power in [true, false] {
-                if low_power && codec != "h264_vaapi" {
+                if low_power && codec != "h264_vaapi" && codec != "h264_qsv" {
                     continue;
                 }
                 let cfg = Config { codec, width, height, fps, bitrate_kbps, device: device.clone(), low_power, qp };
@@ -449,7 +523,9 @@ impl FfmpegEncoder {
                             "{} ready: {}x{} @ {} fps, {}, device {:?}, low_power {}",
                             codec, width, height, fps, rate, device, low_power
                         );
-                        let mut packetizer = Packetizer::default();
+                        // h264_mf ignores the context's colour fields; the
+                        // packetizer writes them into its SPS (others pass as is).
+                        let mut packetizer = Packetizer::with_signal(convert::VIDEO_SIGNAL);
                         packetizer.set_config(&inner.extradata());
                         #[cfg(target_os = "linux")]
                         if codec == "h264_vaapi" {
@@ -457,6 +533,13 @@ impl FfmpegEncoder {
                             let ok = wanted && super::zerocopy::VaapiImport::supported(inner.hw_device, &render_node(&device));
                             crate::capture::set_gpu_frames(ok);
                             log::info!("{codec}: zero-copy capture {}", if ok { "on" } else if wanted { "unavailable (no DRM device)" } else { "off (DISPLAYSWARM_ZEROCOPY=0)" });
+                        }
+                        #[cfg(target_os = "windows")]
+                        if codec == "h264_qsv" {
+                            crate::capture::set_encoder_vendor(0x8086);
+                            let wanted = std::env::var("DISPLAYSWARM_ZEROCOPY").map(|v| v == "1").unwrap_or(false);
+                            crate::capture::set_gpu_frames(wanted);
+                            log::info!("{codec}: zero-copy capture {}", if wanted { "on (checked on the first frame)" } else { "off (set DISPLAYSWARM_ZEROCOPY=1 to try it)" });
                         }
                         return Ok(Self {
                             cfg,
@@ -471,6 +554,12 @@ impl FfmpegEncoder {
                             inner_gen: 0,
                             #[cfg(target_os = "linux")]
                             zc_gen: 0,
+                            #[cfg(target_os = "windows")]
+                            wzc: None,
+                            #[cfg(target_os = "windows")]
+                            wzc_gen: 0,
+                            #[cfg(target_os = "windows")]
+                            scaler: crate::capture::scale::Scaler::new(),
                         });
                     }
                     Err(e) => {
@@ -568,8 +657,82 @@ impl FfmpegEncoder {
     }
 }
 
+#[cfg(target_os = "windows")]
+impl FfmpegEncoder {
+    /// Zero-copy: the frame is a Direct3D 11 texture; the GPU scales, converts
+    /// and encodes it. Any failure turns GPU frames off for good and this frame
+    /// is encoded from a CPU copy, so nothing is lost on a still screen.
+    fn encode_gpu(&mut self, frame: &Frame, g: &crate::capture::GpuFrame) -> Result<Vec<EncodedPacket>, BoxError> {
+        use super::zerocopy_win::{D3d11Import};
+        if self.cfg.codec != "h264_qsv" {
+            crate::capture::set_gpu_frames(false);
+            return self.encode_gpu_on_cpu(frame, g);
+        }
+        let mut want_idr = self.idr.is_due(frame.timestamp_us);
+        self.apply_pending_bitrate(want_idr);
+        if self.wzc.as_ref().is_some_and(|z| !z.import.matches(g) || self.wzc_gen != self.inner_gen) {
+            self.wzc = None;
+        }
+        if self.wzc.is_none() {
+            let built = D3d11Import::new(g, self.cfg.width, self.cfg.height).and_then(|import| {
+                let inner = Inner::open_with(&self.cfg, Some(import.hw()))?;
+                Ok(WinZc { inner, import })
+            });
+            match built {
+                Ok(z) => {
+                    log::info!("{}: zero-copy capture on ({}x{} texture -> {}x{} NV12)", self.cfg.codec, g.width, g.height, self.cfg.width, self.cfg.height);
+                    self.packetizer.set_config(&z.inner.extradata());
+                    self.wzc = Some(z);
+                    self.wzc_gen = self.inner_gen;
+                    want_idr = true; // a new context starts with an IDR
+                }
+                Err(e) => {
+                    log::warn!("{}: zero-copy capture unavailable ({e}); using CPU frames", self.cfg.codec);
+                    crate::capture::set_gpu_frames(false);
+                    return self.encode_gpu_on_cpu(frame, g);
+                }
+            }
+        }
+        let pts = (frame.timestamp_us as i64).max(self.last_pts + 1);
+        let z = self.wzc.as_mut().expect("just built");
+        let out = z
+            .import
+            .process(g)
+            .and_then(|surface| z.inner.encode_surface(surface, pts, want_idr));
+        match out {
+            Ok(out) => {
+                self.last_pts = pts;
+                Ok(self.packets(out, frame.timestamp_us))
+            }
+            Err(e) => {
+                log::warn!("{}: zero-copy frame failed ({e}); using CPU frames", self.cfg.codec);
+                self.wzc = None;
+                crate::capture::set_gpu_frames(false);
+                self.idr.request();
+                self.encode_gpu_on_cpu(frame, g)
+            }
+        }
+    }
+
+    /// Reads the texture back, fits it to the encoder's size and encodes it
+    /// on the CPU path (the capture then keeps sending CPU frames).
+    fn encode_gpu_on_cpu(&mut self, frame: &Frame, g: &crate::capture::GpuFrame) -> Result<Vec<EncodedPacket>, BoxError> {
+        let raw = g.read_bgra()?;
+        let (w, h) = (self.cfg.width, self.cfg.height);
+        let mut data = vec![0u8; w as usize * h as usize * 4];
+        self.scaler.scale(&raw.data, raw.width, raw.height, raw.width as usize * 4, &mut data, w, h);
+        self.idr.request();
+        let cpu = Frame { width: w, height: h, format: crate::capture::PixelFormat::Bgra, data, timestamp_us: frame.timestamp_us, gpu: None };
+        self.encode(&cpu)
+    }
+}
+
 impl VideoEncoder for FfmpegEncoder {
     fn encode(&mut self, frame: &Frame) -> Result<Vec<EncodedPacket>, BoxError> {
+        #[cfg(target_os = "windows")]
+        if let Some(g) = frame.gpu.clone() {
+            return self.encode_gpu(frame, &g);
+        }
         #[cfg(target_os = "linux")]
         if let Some(g) = frame.gpu.clone() {
             return self.encode_gpu(frame, &g);

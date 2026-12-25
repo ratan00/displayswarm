@@ -11,7 +11,7 @@ reasoning and sources behind the finding numbers S1-S8, G1-G9 and F1-F10 used in
 |---|---|---|
 | `claude/inspiring-knuth-9u6kgx` | Everything under "Done" below | Builds; host, IPC and Android unit tests pass; not tried on a real phone |
 | `ccr-30a8a4d9-d7w5l3` | The November improvements | Fully contained in the branch above |
-| `windows-host` | 17 commits of Windows work, tried on a real Windows PC | Not merged; its release workflow is broken (see M1) |
+| `windows-host` | 17 commits of Windows work, tried on a real Windows PC | Merged into the branch above on 2026-12-25 |
 
 ### Done since 0.3.1
 
@@ -20,8 +20,16 @@ reasoning and sources behind the finding numbers S1-S8, G1-G9 and F1-F10 used in
   Android Keystore and kept out of backups; IPC socket and pipe ownership checks.
 - **Pairing by code:** shown in the host window or by `displayswarm-hostd --pair-qr`, scanned in the app.
 - **File transfer** both ways, and **clipboard** on X11, GNOME (through Xwayland) and Windows.
-- **Windows:** typing, tray, start on login, firewall, monitor layout, audio (compiles; not run).
+- **Windows, tried on a real PC before the merge:** PC audio (WASAPI loopback), GPU capture and encoding,
+  self-healing Extend, the USB accessory driver. The zip package has never been built by CI.
+- **Windows, compiles but not run:** typing, tray, start on login, firewall, monitor layout, clipboard,
+  file dialog. The merged whole has not run on Windows either.
 - **Slow links:** the encoder waits for the sender instead of forcing keyframes.
+- **Sway and Hyprland Extend:** a headless output per phone, captured with wlr-screencopy, cleaned up after
+  a crash. Run against headless Sway 1.9; not run: Hyprland, pen and touch mapping, a real phone.
+  Two phones at once share one pen/touch mapping there, so the last one wins.
+- **Android platform:** AGP 9.4, Gradle 9.8, Kotlin 2.5, `compileSdk` 36, own launcher icon, update check at
+  most once a day, HEVC offered only with a hardware decoder that fits. Not run on a phone since.
 - **CI:** tests on every push for the host, `lamco-pipewire` and Android, and a Windows type-check.
 
 ## Rules for new work
@@ -31,37 +39,9 @@ reasoning and sources behind the finding numbers S1-S8, G1-G9 and F1-F10 used in
 - Protocol changes get vectors in `protocol/v2-vectors.txt`, checked by both sides.
 - Tests must not change a developer's desktop, network or real configuration.
 
-## Now: three independent streams
+## Now
 
-Each stream owns its files, so they can proceed in parallel.
-
-### A. Extend on Sway and Hyprland
-
-Owns `host/src/display/`, the output selection in `host/src/capture/`, and the wlroots input mapping.
-
-1. Recognise the two desktops (`XDG_CURRENT_DESKTOP`, `SWAYSOCK`, `HYPRLAND_INSTANCE_SIGNATURE`).
-2. A backend each behind the existing traits: create a headless output, set its mode and scale, report
-   its region, remove it when the session ends, and clean up one left by a crash.
-   Hyprland: `hyprctl output create headless <name>`, `keyword monitor`, `output remove`.
-   Sway: `swaymsg create_output`, `output <name> mode/scale/position`, `output <name> unplug`.
-3. Capture exactly that output, and map touch and pen onto it.
-
-*Done when* a headless Sway creates, configures, lists and removes the output in an ignored-by-default
-live test; Hyprland is covered by parser and command tests until someone runs it.
-
-### B. Android platform update
-
-Owns `client-android/`.
-
-1. Current AGP, Gradle, Kotlin 2 with the Compose compiler plugin, `compileSdk` 36.
-2. `targetSdk` 36 only together with the behaviour it changes: edge-to-edge insets, back handling, and
-   orientation, which Android 16 no longer lets an app lock on large screens.
-3. Adaptive launcher icon in place of the system drawable.
-4. A list of paired PCs with "Forget", and a cached update check (GitHub limits anonymous calls per address).
-5. Advertise HEVC only for a hardware decoder that handles the panel's size and rate (prepares N1).
-
-*Done when* debug and release builds, unit tests and lint pass. Rotation and insets need a check on a
-phone and on a tablet.
+Streams A (Sway and Hyprland) and B (Android platform) are merged; see "Done".
 
 ### C. Release and maintenance hardening
 
@@ -81,11 +61,11 @@ Owns `.github/`, `packaging/`, `host/dist/`, `host/src/daemon/diagnostics.rs` an
 
 | # | Item | Needs |
 |---|---|---|
-| M1 | **Merge `windows-host`.** Conflicts in `host/Cargo.toml` and `host/src/audio/mod.rs`: both sides added Windows audio. Recommendation: keep that branch's `loopback.rs`/`pcm.rs`/`win_service.rs`, which ran on real hardware, and drop `audio/windows.rs` after checking what only it has (virtual cable, microphone). First repair its `release.yml` and README, where `\b`, `\f` and `\r` in Windows paths became control characters. | Maintainer's choice of audio code; a Windows PC |
-| M2 | **Try it on devices:** pairing code, file transfer, rotation, a weak Wi-Fi link, two phones at once. | A phone and a tablet |
+| M1 | **Run the merged Windows host.** Audio comes from `windows-host`, because that code ran on hardware. The November alternative, with the phone's microphone through a virtual cable, was dropped as untested; it is in commit `7970c39` if wanted. | A Windows PC |
+| M2 | **Try it on devices:** pairing code, file transfer, rotation, a weak Wi-Fi link, two phones at once, the release APK after the toolchain update, Extend on a real Sway and Hyprland. | A phone and a tablet |
 | M3 | **Release 0.4.0** once A-C, M1 and M2 are in. | M1, M2 |
 | N1 | **HEVC** for network sessions: `hevc_vaapi`/`nvenc`/`qsv`/`amf`, VPS/SPS/PPS handling, choice in `HelloAck`, fall back to H.264 when the encoder does not open. | A GPU with an HEVC encoder |
-| N2 | **Split `server.rs`** (4,700 lines) into accept, manager, session and pipeline. A pure move, after M1 so that merge stays small. | M1 |
+| N2 | **Split `server.rs`** (4,700 lines) into accept, manager, session and pipeline. A pure move, once the streams above are merged. | A-C |
 
 ## Later
 
@@ -97,9 +77,9 @@ Owns `.github/`, `packaging/`, `host/dist/`, `host/src/daemon/diagnostics.rs` an
 
 ## Decisions for the maintainer
 
-1. **M1:** which Windows audio code stays (recommendation above).
-2. **Bluetooth input mode:** `BluetoothHidInput` is written and tested but nothing opens it, and it costs
+1. **Bluetooth input mode:** `BluetoothHidInput` is written and tested but nothing opens it, and it costs
    four permissions. Recommendation: remove it unless input without host software is a goal.
-3. **Wi-Fi Direct:** detection only, on both sides. Recommendation: remove it; a phone hotspot or USB
+2. **Wi-Fi Direct:** detection only, on both sides. Recommendation: remove it; a phone hotspot or USB
    covers the case.
-4. **Google Play:** whether it is a target. It would require `targetSdk` 36, so it sets the urgency of B2.
+
+Decided: Google Play is not a goal for now, so `targetSdk` stays at 34 (2026-12-25).

@@ -19,6 +19,8 @@ pub fn backend_name() -> &'static str {
     match crate::display::env::current_desktop() {
         Desktop::Kde => "kscreen",
         Desktop::Gnome => "mutter",
+        Desktop::Sway => "sway",
+        Desktop::Hyprland => "hyprland",
         _ => "none",
     }
 }

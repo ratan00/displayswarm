@@ -202,6 +202,8 @@ pub mod primary;
 #[cfg(target_os = "linux")]
 pub mod randr;
 #[cfg(target_os = "linux")]
+pub mod wlroots;
+#[cfg(target_os = "linux")]
 pub mod x11_virtual;
 // Backend-neutral (it only gates the KDE adapter inside); `server.rs` calls it
 // on every platform.

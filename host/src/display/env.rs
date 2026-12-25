@@ -17,6 +17,10 @@ pub struct EnvSnapshot {
     pub xdg_session_type: String,
     pub wayland_display: bool,
     pub x11_display: bool,
+    /// `SWAYSOCK`: sway's IPC socket.
+    pub swaysock: bool,
+    /// `HYPRLAND_INSTANCE_SIGNATURE`, which `hyprctl` needs.
+    pub hyprland_signature: bool,
 }
 
 impl EnvSnapshot {
@@ -27,6 +31,8 @@ impl EnvSnapshot {
             xdg_session_type: var("XDG_SESSION_TYPE"),
             wayland_display: !var("WAYLAND_DISPLAY").is_empty(),
             x11_display: !var("DISPLAY").is_empty(),
+            swaysock: !var("SWAYSOCK").is_empty(),
+            hyprland_signature: !var("HYPRLAND_INSTANCE_SIGNATURE").is_empty(),
         }
     }
 }
@@ -56,6 +62,17 @@ fn desktop_of(env: &EnvSnapshot, session: SessionType) -> Desktop {
         Desktop::Cosmic
     } else if session == SessionType::X11 {
         Desktop::X11Generic
+    } else if has("Hyprland") {
+        Desktop::Hyprland
+    } else if has("sway") {
+        Desktop::Sway
+    // Started from a TTY the desktop name is often unset; the compositor's own
+    // variables say it then. Only when unnamed: a nested compositor leaks them
+    // into another desktop's session.
+    } else if env.xdg_current_desktop.is_empty() && env.hyprland_signature {
+        Desktop::Hyprland
+    } else if env.xdg_current_desktop.is_empty() && env.swaysock {
+        Desktop::Sway
     } else {
         Desktop::Unknown
     }
@@ -93,11 +110,14 @@ impl Capabilities {
         // Any X11 session through RandR (read and events from the server,
         // changes through xrandr; phone-as-main is not built there), KDE
         // through kscreen-doctor (polled), GNOME through DisplayConfig
-        // (signal). Nothing else has a layout adapter yet. `detect` narrows
-        // this down to what the machine really has.
+        // (signal), Sway and Hyprland through their IPC tools (polled; neither
+        // has a primary monitor, and mirroring is not built). Nothing else has
+        // a layout adapter yet. `detect` narrows this down to what the machine
+        // really has.
         let layout = match desktop {
             _ if session == SessionType::X11 => LayoutCaps { primary: false, ..LayoutCaps::ALL },
             Desktop::Kde | Desktop::Gnome => LayoutCaps::ALL,
+            Desktop::Sway | Desktop::Hyprland => LayoutCaps { mirror: false, primary: false, ..LayoutCaps::ALL },
             _ => LayoutCaps::NONE,
         };
         Capabilities {
@@ -152,8 +172,37 @@ fn detect_linux() -> Capabilities {
         apply_x11_probe(&mut caps, super::randr::state().ok().as_ref(), super::randr::xrandr_available());
     } else if caps.desktop == Desktop::Kde && !super::kscreen::available() {
         caps.layout = LayoutCaps::NONE;
+    } else if let Some(compositor) = super::wlroots::Compositor::of(caps.desktop) {
+        let ipc = super::wlroots::Session::current(compositor).and_then(|s| s.outputs().map(drop));
+        let capture = ipc.is_ok().then(crate::capture::wlr::probe).unwrap_or(Ok(()));
+        apply_wlroots_probe(&mut caps, ipc, capture);
     }
     caps
+}
+
+/// Sway and Hyprland make the phone's monitor themselves (a headless output)
+/// and it is read with wlr-screencopy, so the portal's virtual bit says nothing
+/// here: Extend works exactly when the compositor's IPC and screencopy do.
+#[cfg(target_os = "linux")]
+fn apply_wlroots_probe(caps: &mut Capabilities, ipc: Result<(), String>, capture: Result<(), String>) {
+    if ipc.is_err() {
+        caps.layout = LayoutCaps::NONE;
+    }
+    match ipc.and(capture) {
+        Ok(()) => {
+            caps.capture.virtual_ = true;
+            caps.rung = super::model::Rung::Compositor;
+        }
+        Err(why) => {
+            log::info!("{}: no virtual monitor ({why}); Mirror only", caps.desktop.label());
+            caps.capture.virtual_ = false;
+            caps.rung = Capabilities::rung_for(&caps.capture);
+            caps.virtual_reason = Some(format!(
+                "{} cannot make a virtual monitor for the phone: {why}. Mirror is available instead.",
+                caps.desktop.label()
+            ));
+        }
+    }
 }
 
 /// Narrows an X11 session's capabilities to what RandR and the `xrandr` tool
@@ -207,6 +256,7 @@ mod tests {
             xdg_session_type: session.into(),
             wayland_display: session == "wayland",
             x11_display: session == "x11",
+            ..EnvSnapshot::default()
         }
     }
 
@@ -218,6 +268,47 @@ mod tests {
         assert_eq!(Capabilities::derive(&env("X-Cinnamon", "x11"), None).desktop, Desktop::X11Generic);
         assert_eq!(Capabilities::derive(&env("X-Cinnamon", "wayland"), Some(3)).desktop, Desktop::Unknown);
         assert_eq!(Capabilities::derive(&env("", ""), None).desktop, Desktop::Unknown);
+    }
+
+    #[test]
+    fn sway_and_hyprland_are_recognised() {
+        let desktop = |e: &EnvSnapshot| Capabilities::derive(e, Some(1)).desktop;
+        assert_eq!(desktop(&env("sway", "wayland")), Desktop::Sway);
+        assert_eq!(desktop(&env("sway:wlroots", "wayland")), Desktop::Sway);
+        assert_eq!(desktop(&env("Hyprland", "wayland")), Desktop::Hyprland);
+        let unnamed_sway = EnvSnapshot { swaysock: true, wayland_display: true, ..EnvSnapshot::default() };
+        assert_eq!(desktop(&unnamed_sway), Desktop::Sway);
+        let unnamed_hypr = EnvSnapshot { hyprland_signature: true, ..unnamed_sway };
+        assert_eq!(desktop(&unnamed_hypr), Desktop::Hyprland);
+        // Leaked from a nested compositor, or an X11 session: not believed.
+        let kde = EnvSnapshot { swaysock: true, ..env("KDE", "wayland") };
+        assert_eq!(desktop(&kde), Desktop::Kde);
+        let river = EnvSnapshot { swaysock: true, ..env("river", "wayland") };
+        assert_eq!(desktop(&river), Desktop::Unknown);
+        assert_eq!(desktop(&env("sway", "x11")), Desktop::X11Generic);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wlroots_probe_offers_extend_only_when_ipc_and_screencopy_work() {
+        let base = Capabilities::derive(&env("sway", "wayland"), Some(SOURCE_MONITOR));
+        assert!(!base.role_support(Role::Extend).is_yes());
+
+        let mut c = base.clone();
+        apply_wlroots_probe(&mut c, Ok(()), Ok(()));
+        assert!(c.role_support(Role::Extend).is_yes());
+        assert_eq!(c.rung, super::super::model::Rung::Compositor);
+        assert!(c.role_support(Role::PhonePrimary).reason().unwrap().contains("primary"));
+
+        let mut c = base.clone();
+        apply_wlroots_probe(&mut c, Ok(()), Err("no screencopy".into()));
+        assert!(c.role_support(Role::Extend).reason().unwrap().contains("no screencopy"));
+        assert!(c.layout.query && c.role_support(Role::Mirror).is_yes());
+
+        let mut c = base;
+        apply_wlroots_probe(&mut c, Err("swaymsg is not installed".into()), Ok(()));
+        assert!(c.role_support(Role::Extend).reason().unwrap().contains("swaymsg"));
+        assert_eq!(c.layout, LayoutCaps::NONE);
     }
 
     #[test]

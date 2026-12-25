@@ -21,6 +21,14 @@ pub const MATRIX_COEFFICIENTS: i32 = 1;
 /// MediaCodec; full range is signalled inconsistently across Android vendors.
 pub const FULL_RANGE: bool = false;
 
+/// All of the above as the VUI states it, for encoders that leave it out.
+pub const VIDEO_SIGNAL: super::stream::VideoSignal = super::stream::VideoSignal {
+    full_range: FULL_RANGE,
+    primaries: COLOUR_PRIMARIES as u8,
+    transfer: TRANSFER_CHARACTERISTICS as u8,
+    matrix: MATRIX_COEFFICIENTS as u8,
+};
+
 const MATRIX: YuvStandardMatrix = YuvStandardMatrix::Bt709;
 const RANGE: YuvRange = if FULL_RANGE { YuvRange::Full } else { YuvRange::Limited };
 
@@ -40,6 +48,15 @@ pub fn to_nv12(
 ) -> Result<(), String> {
     if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
         return Err(format!("invalid NV12 dimensions {}x{}", width, height));
+    }
+    if format == PixelFormat::Nv12 {
+        // Converted already (by the GPU): just the copy into the encoder's buffer.
+        let n = nv12_len(width, height);
+        if src.len() < n || nv12_out.len() < n {
+            return Err(format!("NV12 buffer too small for {width}x{height}"));
+        }
+        nv12_out[..n].copy_from_slice(&src[..n]);
+        return Ok(());
     }
     if src.len() < width * height * 4 {
         return Err(format!(
@@ -71,6 +88,7 @@ pub fn to_nv12(
         PixelFormat::Bgra => {
             bgra_to_yuv_nv12(&mut image, src, stride, RANGE, MATRIX, YuvConversionMode::Balanced)
         }
+        PixelFormat::Nv12 => unreachable!("copied above"),
     };
     result.map_err(|e| format!("yuv conversion failed: {:?}", e))
 }

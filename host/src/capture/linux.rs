@@ -2027,6 +2027,26 @@ impl ScreenCapturer for PipeWirePortalCapturer {
     }
 }
 
+/// The phone's headless output on Sway or Hyprland, and its capture.
+fn wlr_virtual(
+    compositor: crate::display::wlroots::Compositor,
+    token_key: Option<&str>,
+    mode: crate::display::model::Mode,
+    density_dpi: u16,
+    width: u32,
+    height: u32,
+) -> Result<crate::capture::wlr::WlrCapturer, Box<dyn std::error::Error + Send + Sync>> {
+    use crate::display::wlroots::{Session, VirtualOutput};
+    // The device id is the first part of the token key ("<id>/virtual").
+    let device = token_key.and_then(|k| k.split('/').next()).unwrap_or("phone");
+    let percent = match std::env::var_os("DISPLAYSWARM_NO_AUTOSCALE") {
+        Some(_) => 100,
+        None => crate::display::model::scale_percent_for_dpi(density_dpi),
+    };
+    let output = VirtualOutput::create(Session::current(compositor)?, device, mode, percent)?;
+    Ok(crate::capture::wlr::WlrCapturer::new(output, width, height)?)
+}
+
 // ============================================================================
 // Linux Unified Capturer Backend Dispatcher
 // ============================================================================
@@ -2035,6 +2055,8 @@ enum LinuxBackend {
     X11(X11Capturer),
     Native(NativePortalCapturer),
     PipeWire(PipeWirePortalCapturer),
+    /// Sway and Hyprland: the phone's headless output.
+    Wlr(crate::capture::wlr::WlrCapturer),
     Fallback(MockCapturer),
 }
 
@@ -2124,6 +2146,16 @@ impl LinuxCapturer {
                 }
                 // Single windows only come from a portal.
                 CaptureTarget::Window => {}
+            }
+        }
+        // Sway and Hyprland: make a headless output and copy exactly it. Their
+        // portal cannot create one, so there is nothing to fall back to.
+        if let CaptureTarget::Virtual { width: vw, height: vh, refresh_mhz, density_dpi } = *target {
+            let compositor = crate::display::wlroots::Compositor::of(crate::display::env::current_desktop());
+            if let Some(compositor) = compositor.filter(|_| backend_choice != CaptureBackend::Mock) {
+                let mode = crate::display::model::Mode { width: vw, height: vh, refresh_mhz };
+                let cap = wlr_virtual(compositor, token_key, mode, density_dpi, width, height)?;
+                return Ok(with(LinuxBackend::Wlr(cap)));
             }
         }
         if !matches!(target, CaptureTarget::Monitor { .. }) && backend_choice != CaptureBackend::Mock {
@@ -2347,6 +2379,8 @@ impl LinuxCapturer {
                     "PipeWire (Portal via xcap, awaiting frames - showing test pattern)"
                 }
             }
+            LinuxBackend::Wlr(w) if w.failure().is_some() => "wlr-screencopy (FAILED - see the error above)",
+            LinuxBackend::Wlr(_) => "wlr-screencopy",
             LinuxBackend::Fallback(_) => "Synthetic Test Pattern (NOT your screen)",
         }
     }
@@ -2368,6 +2402,7 @@ impl LinuxCapturer {
             LinuxBackend::Native(n) => n.has_real_frames(),
             LinuxBackend::PipeWire(pw) => pw.has_real_frames(),
             LinuxBackend::X11(_) => true,
+            LinuxBackend::Wlr(w) => w.has_real_frames(),
             LinuxBackend::Fallback(_) => false,
         };
         if real {
@@ -2387,6 +2422,7 @@ impl ScreenCapturer for LinuxCapturer {
             LinuxBackend::X11(x11) => x11.capture_raw_frame(),
             LinuxBackend::Native(n) => ScreenCapturer::capture_frame(n),
             LinuxBackend::PipeWire(pw) => pw.capture_frame(),
+            LinuxBackend::Wlr(w) => w.capture_frame(),
             LinuxBackend::Fallback(mock) => mock.capture_frame(),
         };
         if frame.is_ok() {
@@ -2412,6 +2448,7 @@ impl ScreenCapturer for LinuxCapturer {
                 pace(&mut self.last_poll, timeout);
                 pw.capture_frame().map(Some)
             }
+            LinuxBackend::Wlr(w) => w.next_frame(timeout),
             LinuxBackend::Fallback(mock) => ScreenCapturer::next_frame(mock, timeout),
         };
         if matches!(frame, Ok(Some(_))) {
@@ -2423,6 +2460,7 @@ impl ScreenCapturer for LinuxCapturer {
     fn state(&self) -> CaptureState {
         match &self.backend {
             LinuxBackend::Native(n) => ScreenCapturer::state(n),
+            LinuxBackend::Wlr(w) => w.failure().map_or(CaptureState::Live, CaptureState::Failed),
             _ => CaptureState::Live,
         }
     }
@@ -2431,6 +2469,7 @@ impl ScreenCapturer for LinuxCapturer {
         match &self.backend {
             LinuxBackend::Native(n) => ScreenCapturer::output_region(n),
             LinuxBackend::X11(x11) => x11.output_region(),
+            LinuxBackend::Wlr(w) => Some(w.output_region()),
             _ => None,
         }
     }
@@ -2456,6 +2495,7 @@ impl ScreenCapturer for LinuxCapturer {
             ),
             LinuxBackend::Native(n) => ScreenCapturer::describe_source(n),
             LinuxBackend::PipeWire(pw) => ScreenCapturer::describe_source(pw),
+            LinuxBackend::Wlr(w) => w.describe(),
             LinuxBackend::Fallback(_) => format!(
                 "SYNTHETIC TEST PATTERN {}x{} -- THIS IS NOT YOUR SCREEN",
                 self.width, self.height

@@ -21,4 +21,47 @@ class UpdateCheckerTest {
         assertFalse(UpdateChecker.isNewer("0.2.0", "v0.1.9"))
         assertFalse(UpdateChecker.isNewer("0.1.0", "garbage"))
     }
+
+    private val hour = 60 * 60 * 1000L
+    private val release = ReleaseInfo("v0.4.0", "https://example.invalid/v0.4.0")
+
+    /** One check against a cache kept in [cache], counting the calls that reach GitHub. */
+    private var cache: String? = null
+    private var calls = 0
+    private fun check(now: Long, answer: ReleaseInfo? = release, force: Boolean = false) =
+        UpdateChecker.latest(cache, now, force, { calls++; answer }, { cache = it })
+
+    @Test fun answerIsReusedForADay() {
+        assertEquals(release, check(0))
+        assertEquals(release, check(23 * hour))
+        assertEquals(1, calls)
+        check(24 * hour)
+        assertEquals(2, calls)
+    }
+
+    @Test fun failureIsNotCached() {
+        assertNull(check(0, answer = null))
+        assertNull(cache)
+        assertEquals(release, check(1))
+        assertEquals(2, calls)
+    }
+
+    @Test fun failureAfterExpiryIsReportedAsSuch() {
+        check(0)
+        assertNull(check(25 * hour, answer = null))
+    }
+
+    @Test fun forcedCheckAsksAgain() {
+        check(0)
+        check(1, force = true)
+        assertEquals(2, calls)
+    }
+
+    @Test fun clockSetBackOrDamagedCacheAsksAgain() {
+        check(10 * hour)
+        check(0)
+        cache = "not json"
+        assertEquals(release, check(1))
+        assertEquals(3, calls)
+    }
 }
