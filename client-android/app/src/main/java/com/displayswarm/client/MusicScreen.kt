@@ -2,35 +2,63 @@ package com.displayswarm.client
 
 import android.util.Log
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Repeat
+import androidx.compose.material.icons.filled.RepeatOne
+import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -39,6 +67,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -89,60 +118,239 @@ private fun Line(text: String, bright: Boolean = false) = Text(
     color = if (bright) Scheme.onSurface else Scheme.onSurfaceVariant
 )
 
-/** Search field, sources and results; [onPlay] gets the whole list so the next song follows. */
+/** What can be done with a track, given to every list. */
+class TrackActions(
+    val library: MusicLibrary,
+    val play: (List<Track>, Int) -> Unit,
+    val enqueue: (List<Track>, Boolean) -> Unit
+) {
+    /** What the "add to playlist" dialog is open for. */
+    var adding by mutableStateOf<List<Track>?>(null)
+}
+
 @Composable
-fun MusicBrowser(search: MusicSearch, current: Track?, onFiles: () -> Unit, onPlay: (List<Track>, Int) -> Unit) {
+private fun TrackRow(t: Track, current: Boolean, onClick: () -> Unit, trailing: @Composable () -> Unit) {
+    Row(Modifier.fillMaxWidth().clickable(onClick = onClick), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f).padding(vertical = 8.dp)) {
+            Text(t.title, maxLines = 1, overflow = TextOverflow.Ellipsis, color = if (current) Scheme.primary else Scheme.onSurface)
+            if (t.artist.isNotBlank()) Line(t.artist)
+        }
+        trailing()
+    }
+}
+
+/** [tracks] with a heart and a menu each; [onRemove] adds an entry to take one out of this list. */
+@Composable
+private fun TrackList(tracks: List<Track>, current: Track?, actions: TrackActions, onRemove: ((Track) -> Unit)? = null) {
+    val library by actions.library.state.collectAsState()
+    var limit by remember { mutableIntStateOf(PAGE) }
+    tracks.take(limit).forEachIndexed { i, t ->
+        TrackRow(t, t.uri == current?.uri, { actions.play(tracks, i) }) {
+            val fav = library.isFavourite(t)
+            IconButton(onClick = { actions.library.change { it.toggleFavourite(t) } }) {
+                Icon(
+                    if (fav) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
+                    if (fav) "Remove from favourites" else "Add to favourites",
+                    tint = if (fav) Scheme.primary else Scheme.onSurfaceVariant
+                )
+            }
+            Box {
+                var open by remember { mutableStateOf(false) }
+                IconButton(onClick = { open = true }) { Icon(Icons.Filled.MoreVert, "More for ${t.title}") }
+                DropdownMenu(open, onDismissRequest = { open = false }) {
+                    @Composable
+                    fun entry(text: String, act: () -> Unit) = DropdownMenuItem(text = { Text(text) }, onClick = { open = false; act() })
+                    entry("Play next") { actions.enqueue(listOf(t), true) }
+                    entry("Add to queue") { actions.enqueue(listOf(t), false) }
+                    entry("Add to playlist") { actions.adding = listOf(t) }
+                    onRemove?.let { entry("Remove from this playlist") { it(t) } }
+                }
+            }
+        }
+    }
+    if (tracks.size > limit) TextButton(onClick = { limit += PAGE }) { Text("Show more (${tracks.size - limit})") }
+}
+
+/** Lists are not lazy, being part of one scrolling screen; this keeps long ones quick. */
+private const val PAGE = 40
+
+@Composable
+fun AddToPlaylistDialog(actions: TrackActions) {
+    val tracks = actions.adding ?: return
+    val library by actions.library.state.collectAsState()
+    var name by remember { mutableStateOf("") }
+    val close = { actions.adding = null }
+    val add = { to: String -> actions.library.change { it.addTo(to, tracks) }; close() }
+    AlertDialog(
+        onDismissRequest = close,
+        title = { Text(if (tracks.size == 1) "Add to playlist" else "Save ${tracks.size} as playlist") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                library.playlists.forEach { p -> TextButton(onClick = { add(p.name) }) { Text("${p.name} (${p.tracks.size})") } }
+                OutlinedTextField(name, { name = it }, label = { Text("New playlist") }, singleLine = true)
+            }
+        },
+        confirmButton = { TextButton(enabled = name.isNotBlank(), onClick = { add(name) }) { Text("Create") } },
+        dismissButton = { TextButton(onClick = close) { Text("Cancel") } }
+    )
+}
+
+/** The catalogues, files, and what the user kept. */
+@Composable
+fun MusicBrowser(search: MusicSearch, current: Track?, actions: TrackActions, onFiles: () -> Unit) {
+    var mine by rememberSaveable { mutableStateOf(false) }
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Play music on both phones", style = MaterialTheme.typography.titleMedium)
-            Text(
-                "Played by DisplaySwarm itself, so Android asks for nothing. Searches go straight to Audius or Radio Browser.",
-                style = MaterialTheme.typography.bodyMedium, color = Scheme.onSurfaceVariant
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("Music", style = MaterialTheme.typography.titleMedium)
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 MusicCatalog.entries.forEach { c ->
-                    FilterChip(selected = c == search.catalog, onClick = { search.choose(c) }, label = { Text(c.label) })
+                    FilterChip(selected = !mine && c == search.catalog, onClick = { mine = false; search.choose(c) }, label = { Text(c.label) })
                 }
-                TextButton(onClick = onFiles) { Text("Files on this phone") }
+                FilterChip(selected = mine, onClick = { mine = true }, label = { Text("My music") })
             }
-            OutlinedTextField(
-                value = search.query, onValueChange = { search.query = it },
-                label = { Text(search.catalog.hint) }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = { search.run() })
-            )
-            Button(onClick = { search.run() }) { Text(if (search.query.isBlank()) "Show popular" else "Search") }
-            search.status?.let { Text(it, color = Scheme.onSurfaceVariant) }
-            search.results.forEachIndexed { i, t ->
-                Column(Modifier.fillMaxWidth().clickable { onPlay(search.results, i) }.padding(vertical = 8.dp)) {
-                    Text(
-                        t.title, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        color = if (t.uri == current?.uri) Scheme.primary else Scheme.onSurface
-                    )
-                    if (t.artist.isNotBlank()) Line(t.artist)
-                }
+            if (mine) MyMusic(current, actions, onFiles) else {
+                OutlinedTextField(
+                    value = search.query, onValueChange = { search.query = it },
+                    label = { Text(search.catalog.hint) }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = { search.run() })
+                )
+                Button(onClick = { search.run() }) { Text(if (search.query.isBlank()) "Show popular" else "Search") }
+                search.status?.let { Text(it, color = Scheme.onSurfaceVariant) }
+                key(search.results) { TrackList(search.results, current, actions) }
+                if (search.results.isEmpty()) Line("Searches go straight to Audius or Radio Browser.")
             }
         }
     }
 }
 
 @Composable
-fun NowPlayingBar(now: NowPlaying, player: MusicPlayer?) {
+private fun MyMusic(current: Track?, actions: TrackActions, onFiles: () -> Unit) {
+    val library by actions.library.state.collectAsState()
+    // Null is the overview, "" the favourites: a playlist's name is never empty.
+    var open by rememberSaveable { mutableStateOf<String?>(null) }
+    val name = open
+    val list = if (name == "") library.favourites else library.playlists.find { it.name == name }?.tracks
+    if (name == null || list == null) {
+        TextButton(onClick = { open = "" }) { Text("Favourites (${library.favourites.size})") }
+        library.playlists.forEach { p -> TextButton(onClick = { open = p.name }) { Text("${p.name} (${p.tracks.size})") } }
+        TextButton(onClick = onFiles) { Text("Files on this phone\u2026") }
+        return
+    }
+    var deleting by remember { mutableStateOf(false) }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        IconButton(onClick = { open = null }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "All of my music") }
+        Text(name.ifEmpty { "Favourites" }, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (name.isNotEmpty()) IconButton(onClick = { deleting = true }) { Icon(Icons.Filled.Delete, "Delete playlist") }
+    }
+    if (list.isEmpty()) Line(if (name.isEmpty()) "Tap the heart on a song or station to keep it here." else "This playlist is empty.")
+    else Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Button(onClick = { actions.play(list, 0) }) { Text("Play") }
+        TextButton(onClick = { actions.play(list.shuffled(), 0) }) { Text("Shuffle") }
+        TextButton(onClick = { actions.enqueue(list, false) }) { Text("Add to queue") }
+    }
+    TrackList(list, current, actions, if (name.isEmpty()) null else { t -> actions.library.change { it.removeFrom(name, t) } })
+    if (deleting) AlertDialog(
+        onDismissRequest = { deleting = false },
+        title = { Text("Delete $name?") },
+        text = { Text("The playlist is removed from this phone. The songs themselves are not.") },
+        confirmButton = { TextButton(onClick = { deleting = false; open = null; actions.library.change { it.delete(name) } }) { Text("Delete") } },
+        dismissButton = { TextButton(onClick = { deleting = false }) { Text("Cancel") } }
+    )
+}
+
+private fun clock(ms: Long): String {
+    val s = ms / 1000
+    return if (s >= 3600) "%d:%02d:%02d".format(s / 3600, s / 60 % 60, s % 60) else "%d:%02d".format(s / 60, s % 60)
+}
+
+@Composable
+private fun SeekBar(now: NowPlaying, player: MusicPlayer?) {
+    var position by remember(now.track) { mutableLongStateOf(player?.positionMs ?: 0) }
+    var dragging by remember(now.track) { mutableStateOf<Float?>(null) }
+    LaunchedEffect(player, now.track) {
+        while (true) {
+            position = player?.positionMs ?: 0
+            delay(500)
+        }
+    }
+    val shown = dragging?.toLong() ?: position.coerceIn(0, now.durationMs)
+    Slider(
+        value = shown.toFloat(), valueRange = 0f..now.durationMs.toFloat(),
+        onValueChange = { dragging = it },
+        onValueChangeFinished = {
+            dragging?.let { position = it.toLong(); player?.seekTo(it.toLong()) }
+            dragging = null
+        },
+        modifier = Modifier.semantics { contentDescription = "Position in the song" }
+    )
+    Row {
+        Line(clock(shown))
+        Spacer(Modifier.weight(1f))
+        Line(clock(now.durationMs))
+    }
+}
+
+@Composable
+fun NowPlayingBar(now: NowPlaying, player: MusicPlayer?, actions: TrackActions) {
+    val library by actions.library.state.collectAsState()
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Line(now.track.title, bright = true)
-            Line(now.error ?: if (now.loading) "Loading\u2026" else now.track.artist)
             Row(verticalAlignment = Alignment.CenterVertically) {
-                if (!now.track.live) IconButton(onClick = { player?.skip(-1) }) { Icon(Icons.Filled.SkipPrevious, "Previous") }
-                IconButton(onClick = { player?.toggle() }) {
+                Column(Modifier.weight(1f)) {
+                    Line(now.track.title, bright = true)
+                    Line(now.error ?: if (now.loading) "Loading\u2026" else now.track.artist)
+                }
+                val fav = library.isFavourite(now.track)
+                IconButton(onClick = { actions.library.change { it.toggleFavourite(now.track) } }) {
+                    Icon(if (fav) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder, if (fav) "Remove from favourites" else "Add to favourites")
+                }
+            }
+            if (now.durationMs > 0) SeekBar(now, player)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = { player?.shuffleRest() }, enabled = now.queue.size - now.index > 2) { Icon(Icons.Filled.Shuffle, "Shuffle what comes next") }
+                IconButton(onClick = { player?.skip(-1) }, enabled = now.hasPrevious) { Icon(Icons.Filled.SkipPrevious, "Previous") }
+                FilledIconButton(onClick = { player?.setPlaying(!now.playing) }) {
                     if (now.playing) Icon(Icons.Filled.Pause, "Pause") else Icon(Icons.Filled.PlayArrow, "Play")
                 }
-                if (!now.track.live) IconButton(onClick = { player?.skip(1) }) { Icon(Icons.Filled.SkipNext, "Next") }
-                TextButton(onClick = { player?.setMuted(!now.muted) }) {
-                    Icon(if (now.muted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp, null)
-                    Text(if (now.muted) "Silent here" else "Playing here too", Modifier.padding(start = 8.dp))
+                IconButton(onClick = { player?.skip(1) }, enabled = now.hasNext) { Icon(Icons.Filled.SkipNext, "Next") }
+                IconButton(onClick = { player?.setRepeat(Repeat.entries[(now.repeat.ordinal + 1) % Repeat.entries.size]) }) {
+                    Icon(
+                        if (now.repeat == Repeat.ONE) Icons.Filled.RepeatOne else Icons.Filled.Repeat,
+                        when (now.repeat) { Repeat.OFF -> "Repeat is off"; Repeat.ALL -> "Repeating the queue"; Repeat.ONE -> "Repeating this song" },
+                        tint = if (now.repeat == Repeat.OFF) Scheme.onSurfaceVariant else Scheme.primary
+                    )
                 }
+            }
+            TextButton(onClick = { player?.setMuted(!now.muted) }) {
+                Icon(if (now.muted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp, null)
+                Text(if (now.muted) "Silent here" else "Playing here too", Modifier.padding(start = 8.dp))
             }
         }
     }
 }
+
+/** What comes after the current track. */
+@Composable
+fun QueueCard(now: NowPlaying, player: MusicPlayer?, actions: TrackActions) {
+    val rest = now.queue.drop(now.index + 1)
+    if (rest.isEmpty()) return
+    var limit by remember { mutableIntStateOf(SHORT) }
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Up next (${rest.size})", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                TextButton(onClick = { actions.adding = now.queue }) { Text("Save queue") }
+            }
+            rest.take(limit).forEachIndexed { i, t ->
+                val at = now.index + 1 + i
+                TrackRow(t, false, { player?.jumpTo(at) }) {
+                    IconButton(onClick = { player?.remove(at) }) { Icon(Icons.Filled.Close, "Remove ${t.title} from the queue") }
+                }
+            }
+            if (rest.size > limit) TextButton(onClick = { limit += PAGE }) { Text("Show more (${rest.size - limit})") }
+        }
+    }
+}
+
+private const val SHORT = 5

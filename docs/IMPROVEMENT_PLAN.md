@@ -35,6 +35,8 @@ reasoning and sources behind the finding numbers S1-S8, G1-G9 and F1-F10 used in
 - **Music player for it:** Media3 plays Audius songs, Radio Browser stations and files; the decoded sound goes to
   the listeners, so no capture prompt. YouTube Music clients (Metrolist, NewPipeExtractor) were not used:
   YouTube's terms forbid automated access without permission. HLS stations are left out.
+  Favourites and playlists are kept in `music.json`; a media session gives lock-screen and headset controls. The
+  player and its service are tested on Robolectric with real files, not on a phone.
 - **CI and releases:** tests on every push for the host, `lamco-pipewire` and Android, a Windows type-check and
   clippy's bug lints; a weekly advisory check and Dependabot. A release publishes only from a tag whose tests
   pass, with pinned actions, verified downloads and `SHA256SUMS`. The new `release.yml` has not run yet.

@@ -30,15 +30,17 @@ sealed interface SoundShareState {
     /** [message] says why the last run ended, if it did not end by the user's hand. */
     data class Idle(val message: String? = null) : SoundShareState
     /** [music] is what the app itself plays, or null when it shares the sound of other apps. */
-    data class Sharing(val code: String, val listeners: Int = 0, val music: NowPlaying? = null) : SoundShareState
+    /** Without a [code] (no network to share on) music plays on this phone alone. */
+    data class Sharing(val code: String?, val listeners: Int = 0, val music: NowPlaying? = null) : SoundShareState
     data class Listening(val name: String, val connected: Boolean = false) : SoundShareState
 }
 
 /**
  * Phone-to-phone sound: shares music the app plays itself ([MusicPlayer]),
  * shares what other apps play (Android 10's playback capture, which needs the
- * screen-capture consent), or plays another phone's sound. A foreground service, so both carry on in the background. It has
- * nothing to do with a PC session and can run beside one.
+ * screen-capture consent), or plays another phone's sound. A foreground service,
+ * so all of it carries on in the background. It has nothing to do with a PC
+ * session and can run beside one.
  */
 class SoundShareService : Service() {
     /** One run, sharing or listening. */
@@ -54,6 +56,10 @@ class SoundShareService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val music = run as? Music
+        if (MusicSession.handle(intent?.action, music?.player) { stopSelf() }) {
+            if (run == null) stopSelf()
+            return START_NOT_STICKY
+        }
         if (intent?.action == ACTION_PLAY && music != null) {
             // A second quick tap, sent before the player existed: not a reason to start over.
             pending?.let { (tracks, index) -> music.player.play(tracks, index) }
@@ -224,15 +230,16 @@ class SoundShareService : Service() {
 
     private fun playMusic() {
         try {
-            foregroundPlayback("Playing music for the phones that listen")
+            foregroundPlayback(notification("Playing music"))
             val (tracks, index) = pending ?: return
             pending = null
             val music = Music()
             run = music
             controls = music.player
-            mutableState.value = SoundShareState.Sharing(music.broadcast.link.toUri(), music = NowPlaying(tracks[index]))
+            shareAgain = music::share
+            mutableState.value = SoundShareState.Sharing(null, music = NowPlaying(tracks[index]))
             locks.acquire()
-            music.broadcast.start()
+            music.share()
             music.player.play(tracks, index)
         } catch (e: Exception) {
             Log.w(TAG, "cannot play music", e)
@@ -241,15 +248,42 @@ class SoundShareService : Service() {
     }
 
     private inner class Music : Run {
-        val broadcast = broadcast(this)
-        val player = MusicPlayer(this@SoundShareService, broadcast::send) { now ->
+        @Volatile
+        private var broadcast: SoundBroadcast? = null
+        private val session = MusicSession(this@SoundShareService, { controls }, ::stopSelf)
+        private var shown: NowPlaying? = null
+        val player: MusicPlayer = MusicPlayer(this@SoundShareService, { broadcast?.send(it) }, ::onChange)
+
+        /** Lets other phones listen, if there is a network to do it on; the music does not depend on it. */
+        fun share() {
+            if (broadcast != null) return
+            try {
+                val b = broadcast(this)
+                b.start()
+                broadcast = b
+                update(this) { if (it is SoundShareState.Sharing) it.copy(code = b.link.toUri()) else it }
+            } catch (e: SoundShareException) {
+                Log.i(TAG, "music stays on this phone: ${e.message}")
+            }
+        }
+
+        private fun onChange(now: NowPlaying) {
             update(this) { if (it is SoundShareState.Sharing) it.copy(music = now) else it }
+            session.update(now, player.positionMs)
+            // The notification shows less than the state holds; Android drops updates that come too fast.
+            val look = now.copy(queue = emptyList(), index = if (now.hasPrevious) 1 else 0, durationMs = 0, loading = false, muted = false, repeat = Repeat.OFF)
+            if (look != shown) {
+                shown = look
+                foregroundPlayback(session.decorate(builder(), now, ::command))
+            }
         }
 
         override fun close() {
             controls = null
+            shareAgain = null
             player.close()
-            broadcast.close()
+            session.close()
+            broadcast?.close()
         }
     }
 
@@ -257,7 +291,7 @@ class SoundShareService : Service() {
 
     private fun listen(link: SoundLink?) {
         try {
-            foregroundPlayback("Playing another phone's sound")
+            foregroundPlayback(notification("Playing another phone's sound"))
         } catch (e: Exception) {
             Log.w(TAG, "could not go foreground", e)
             return
@@ -270,8 +304,7 @@ class SoundShareService : Service() {
         listening.start()
     }
 
-    private fun foregroundPlayback(text: String) {
-        val n = notification(text)
+    private fun foregroundPlayback(n: Notification) {
         if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
         else startForeground(NOTIFICATION_ID, n)
     }
@@ -299,7 +332,18 @@ class SoundShareService : Service() {
         }
     }
 
-    private fun notification(text: String): Notification {
+    private fun command(action: String): PendingIntent = PendingIntent.getService(
+        this, 1, Intent(this, SoundShareService::class.java).setAction(action),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+    )
+
+    private fun notification(text: String): Notification = builder()
+        .setContentTitle("DisplaySwarm")
+        .setContentText(text)
+        .addAction(Notification.Action.Builder(null, "Stop", command(ACTION_STOP)).build())
+        .build()
+
+    private fun builder(): Notification.Builder {
         val nm = getSystemService(NotificationManager::class.java)
         if (nm.getNotificationChannel(CHANNEL_ID) == null) {
             nm.createNotificationChannel(
@@ -313,18 +357,10 @@ class SoundShareService : Service() {
             this, 0, Intent(this, SoundShareActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val stop = PendingIntent.getService(
-            this, 1, Intent(this, SoundShareService::class.java).setAction(ACTION_STOP),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_lock_silent_mode_off)
-            .setContentTitle("DisplaySwarm")
-            .setContentText(text)
             .setOngoing(true)
             .setContentIntent(open)
-            .addAction(Notification.Action.Builder(null, "Stop", stop).build())
-            .build()
     }
 
     companion object {
@@ -363,6 +399,15 @@ class SoundShareService : Service() {
             pending = tracks to index
             context.startForegroundService(Intent(context, SoundShareService::class.java).setAction(ACTION_PLAY))
         }
+
+        /** Puts [tracks] in the queue, or starts them if nothing plays. */
+        fun enqueue(context: Context, tracks: List<Track>, next: Boolean) =
+            controls?.enqueue(tracks, next) ?: play(context, tracks, 0)
+
+        /** Tries again to let others hear the music that plays; the state gets a code if it works. */
+        fun shareMusic() { shareAgain?.invoke() }
+
+        private var shareAgain: (() -> Unit)? = null
 
         fun listen(context: Context, link: SoundLink) = context.startForegroundService(
             Intent(context, SoundShareService::class.java).setAction(ACTION_LISTEN).putExtra(EXTRA_LINK, link.toUri())

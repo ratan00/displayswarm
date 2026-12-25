@@ -16,6 +16,7 @@ Use your Android phones or tablets as a second monitor/speaker for your Linux PC
 - Laptop audio on the phone, phone microphone to the laptop, synced across devices
 - Phone-to-phone sound, without a PC: one phone plays, up to 8 others scan its code and hear it, encrypted, over the same Wi-Fi or hotspot
   - Built-in player, with no permission prompt or account: songs from [Audius](https://audius.co), radio stations from [Radio Browser](https://www.radio-browser.info), or audio files on the phone. A search goes from the phone straight to that service
+  - Favourites, playlists, a queue, shuffle and repeat, and controls on the lock screen. It also plays with no other phone around
   - Or the sound of other apps (Android 10+, behind Android's screen-recording prompt). Calls are never shared, and apps can refuse to have their sound captured
   - New, not yet tried on real phones
 - Clipboard sharing and file transfer

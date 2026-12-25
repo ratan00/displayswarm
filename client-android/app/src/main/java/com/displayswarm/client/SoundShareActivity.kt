@@ -74,6 +74,14 @@ class SoundShareActivity : AppCompatActivity() {
     }
 
     private val search = MusicSearch(lifecycleScope)
+    private val library by lazy { MusicLibrary.get(this) }
+    private val actions by lazy {
+        TrackActions(
+            library,
+            play = { list, i -> problem = null; SoundShareService.play(this, list, i) },
+            enqueue = { list, next -> SoundShareService.enqueue(this, list, next) }
+        )
+    }
 
     /** The file's name; also keeps the permission to read it, for when the music outlives this screen. */
     private fun fileName(uri: Uri): String {
@@ -91,8 +99,10 @@ class SoundShareActivity : AppCompatActivity() {
     }
 
     private fun chooseFiles() {
-        // The system keeps a limited number of these; the last choice is no longer needed.
-        contentResolver.persistedUriPermissions.forEach {
+        // The system keeps a limited number of these; give back what no list uses any more.
+        val playing = (SoundShareService.state.value as? SoundShareState.Sharing)?.music?.queue.orEmpty().map { it.uri }
+        val used = library.state.value.uris() + playing
+        contentResolver.persistedUriPermissions.filter { it.uri.toString() !in used }.forEach {
             try { contentResolver.releasePersistableUriPermission(it.uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: SecurityException) {}
         }
         files.launch(arrayOf("audio/*"))
@@ -100,7 +110,7 @@ class SoundShareActivity : AppCompatActivity() {
 
     @Composable
     private fun Browser(current: Track?) =
-        MusicBrowser(search, current, ::chooseFiles) { list, i -> problem = null; SoundShareService.play(this, list, i) }
+        MusicBrowser(search, current, actions, ::chooseFiles)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -172,6 +182,7 @@ class SoundShareActivity : AppCompatActivity() {
                     is SoundShareState.Listening -> Listening(state)
                 }
                 TextButton(onClick = { finish() }) { Text("Back") }
+                AddToPlaylistDialog(actions)
             }
         }
     }
@@ -206,7 +217,18 @@ class SoundShareActivity : AppCompatActivity() {
 
     @Composable
     private fun Sharing(state: SoundShareState.Sharing) {
-        state.music?.let { NowPlayingBar(it, SoundShareService.controls) }
+        state.music?.let {
+            NowPlayingBar(it, SoundShareService.controls, actions)
+            QueueCard(it, SoundShareService.controls, actions)
+            Browser(it.track)
+        }
+        val link = state.code
+        if (link == null) {
+            Muted("Playing on this phone only. For others to listen, connect both phones to the same Wi-Fi, or turn on this phone's hotspot.")
+            Button(onClick = { SoundShareService.shareMusic() }) { Text("Let other phones listen") }
+            TextButton(onClick = { SoundShareService.stop(this) }) { Text("Stop music") }
+            return
+        }
         Text(
             when (state.listeners) {
                 0 -> "Waiting for a phone to scan this code"
@@ -215,13 +237,12 @@ class SoundShareActivity : AppCompatActivity() {
             },
             style = MaterialTheme.typography.titleMedium
         )
-        val code = remember(state.code) {
-            BarcodeEncoder().encodeBitmap(state.code, BarcodeFormat.QR_CODE, 512, 512).asImageBitmap()
+        val code = remember(link) {
+            BarcodeEncoder().encodeBitmap(link, BarcodeFormat.QR_CODE, 512, 512).asImageBitmap()
         }
         Image(code, "Code for the other phone to scan", Modifier.size(280.dp), filterQuality = FilterQuality.None)
         Muted("On the other phone: DisplaySwarm > Phone-to-phone sound > Scan code. Up to ${SoundSender.MAX_LISTENERS} phones can listen. Anyone who scans this code hears this phone until you stop; the next share gets a new code.")
-        Button(onClick = { SoundShareService.stop(this) }) { Text("Stop sharing") }
-        state.music?.let { Browser(it.track) }
+        Button(onClick = { SoundShareService.stop(this) }) { Text(if (state.music != null) "Stop music" else "Stop sharing") }
     }
 
     @Composable

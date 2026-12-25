@@ -60,6 +60,8 @@ android {
     }
     testOptions {
         unitTests.isReturnDefaultValues = true
+        // For the tests that run on Robolectric's simulated Android.
+        unitTests.isIncludeAndroidResources = true
     }
     buildFeatures {
         viewBinding = true
@@ -87,4 +89,8 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     // The real org.json for unit tests; android.jar only has stubs there.
     testImplementation("org.json:json:20240303")
+    // Runs the music player and its service for real, without a phone.
+    testImplementation("org.robolectric:robolectric:4.18.1")
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 }
