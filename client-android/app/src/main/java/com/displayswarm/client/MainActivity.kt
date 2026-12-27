@@ -12,6 +12,8 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.KeyEvent
+import android.view.OrientationEventListener
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
@@ -37,6 +39,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, ClientActions 
         const val TAG = "DisplaySwarmActivity"
         /** A session that lasted this long starts the retries afresh; one that keeps dying does not. */
         const val STABLE_SESSION_MS = 10_000L
+        /** Longer than Android takes for a rotation of its own. */
+        const val ORIENTATION_NUDGE_AFTER_MS = 1_500L
+        const val ORIENTATION_NUDGE_SPACING_MS = 5_000L
     }
 
     private lateinit var videoSurface: SurfaceView
@@ -196,6 +201,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, ClientActions 
 
     override fun onResume() {
         super.onResume()
+        if (orientationWatch.canDetectOrientation()) orientationWatch.enable()
         refreshUsbStatus()
         wifiHosts.startDiscovery()
         // The user is looking: do not sit out the rest of a wait.
@@ -273,10 +279,79 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, ClientActions 
     }
 
     private fun applyOrientationPolicy() {
+        nudgedRotation = null
         requestedOrientation = if (settings.rotationLock) {
             ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         } else {
             ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+        }
+    }
+
+    // ---- Orientation nudge ------------------------------------------------
+    //
+    // Android keeps the rotation it started the activity in until the sensor
+    // reports a *change*. The USB intent often starts the app over a portrait
+    // lock screen or launcher, so a phone already standing in landscape shows
+    // a portrait screen sideways (and the host gets a portrait panel) until it
+    // is moved. The accelerometer is read here as well: when it has disagreed
+    // with the display for longer than a normal rotation takes, that rotation
+    // is asked for, and held until the phone is turned again; then the sensor
+    // policy is back (Android has a fresh change to act on by then).
+
+    /** Display rotation the accelerometer reading stands for, or null near a boundary. */
+    private fun rotationForDegrees(deg: Int): Int? = when (deg) {
+        in 0..30, in 330..359 -> Surface.ROTATION_0
+        in 60..120 -> Surface.ROTATION_270 // left side up
+        in 150..210 -> Surface.ROTATION_180
+        in 240..300 -> Surface.ROTATION_90 // right side up
+        else -> null
+    }
+
+    private fun orientationForRotation(rotation: Int): Int = when (rotation) {
+        Surface.ROTATION_90 -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        Surface.ROTATION_180 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT
+        Surface.ROTATION_270 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+        else -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+    }
+
+    private fun currentRotation(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display?.rotation ?: Surface.ROTATION_0
+        else @Suppress("DEPRECATION") windowManager.defaultDisplay.rotation
+
+    /** Since when the sensor has disagreed with the display (0 = it agrees). */
+    private var orientationMismatchSinceMs = 0L
+    private var lastOrientationNudgeMs = 0L
+    /** The rotation a nudge holds, until the phone is turned away from it. */
+    private var nudgedRotation: Int? = null
+
+    private val orientationWatch: OrientationEventListener by lazy {
+        object : OrientationEventListener(this) {
+            override fun onOrientationChanged(deg: Int) {
+                if (deg == ORIENTATION_UNKNOWN || settings.rotationLock) {
+                    orientationMismatchSinceMs = 0L // flat on a table: nothing to go by
+                    return
+                }
+                val want = rotationForDegrees(deg) ?: return
+                val now = SystemClock.elapsedRealtime()
+                if (nudgedRotation != null && want != nudgedRotation) {
+                    applyOrientationPolicy() // turned again: the sensor policy takes over
+                    orientationMismatchSinceMs = 0L
+                    return
+                }
+                if (want == currentRotation()) {
+                    orientationMismatchSinceMs = 0L
+                    return
+                }
+                if (orientationMismatchSinceMs == 0L) orientationMismatchSinceMs = now
+                if (now - orientationMismatchSinceMs < ORIENTATION_NUDGE_AFTER_MS ||
+                    now - lastOrientationNudgeMs < ORIENTATION_NUDGE_SPACING_MS
+                ) return
+                lastOrientationNudgeMs = now
+                orientationMismatchSinceMs = 0L
+                Log.i(TAG, "Display stuck at rotation ${currentRotation()} while the phone is at $want; rotating")
+                nudgedRotation = want
+                requestedOrientation = orientationForRotation(want)
+            }
         }
     }
 
@@ -861,6 +936,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, ClientActions 
     override fun onPause() {
         super.onPause()
         wifiHosts.stopDiscovery()
+        orientationWatch.disable()
+        orientationMismatchSinceMs = 0L
     }
 
     override fun onDestroy() {
