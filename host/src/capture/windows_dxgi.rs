@@ -111,9 +111,42 @@ pub fn read_texture(
     }
 }
 
+/// How long the display driver may hold a shared texture; it only queues a copy.
+const SHARED_LOCK_MS: u32 = 100;
+
+/// Keeps a shared texture from being overwritten until dropped.
+pub struct GpuFrameLock<'a>(Option<&'a windows::Win32::Graphics::Dxgi::IDXGIKeyedMutex>);
+
+impl Drop for GpuFrameLock<'_> {
+    fn drop(&mut self) {
+        if let Some(m) = self.0 {
+            // SAFETY: we hold the lock. Releasing also submits the queued GPU work.
+            if let Err(e) = unsafe { m.ReleaseSync(0) } {
+                log::debug!("unlocking a shared frame: {e}");
+            }
+        }
+    }
+}
+
 impl crate::capture::GpuFrame {
+    /// Needed around queueing any GPU work that reads the texture. Meanwhile
+    /// the driver may have put a newer picture in it, never half a one.
+    pub fn lock(&self) -> Result<GpuFrameLock<'_>, String> {
+        let Some(m) = &self.shared else { return Ok(GpuFrameLock(None)) };
+        // SAFETY: a live COM object. Called through the vtable because a
+        // timeout is a success code.
+        let got = unsafe { (Interface::vtable(m).AcquireSync)(m.as_raw(), 0, SHARED_LOCK_MS) };
+        got.ok().map_err(|e| format!("locking a shared frame: {e}"))?;
+        // WAIT_ABANDONED (0x80): the driver's process is gone, but we own it.
+        if got.0 != 0 && got.0 != 0x80 {
+            return Err("a shared frame stayed locked".into());
+        }
+        Ok(GpuFrameLock(Some(m)))
+    }
+
     /// The picture as a CPU copy, for when zero-copy fails.
     pub fn read_bgra(&self) -> Result<RawFrame, String> {
+        let _lock = self.lock()?;
         let d3d = D3d { device: self.device.clone(), context: self.context.clone() };
         read_texture(&d3d, &self.texture, &mut None, self.width, self.height)
     }

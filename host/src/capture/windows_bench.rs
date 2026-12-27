@@ -29,13 +29,13 @@ fn env_u32(k: &str, d: u32) -> u32 {
 }
 
 /// A window that changes every compositor frame until dropped.
-pub(super) struct Animation {
+pub(crate) struct Animation {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Animation {
-    pub(super) fn start(left: i32, top: i32) -> Self {
+    pub(crate) fn start(left: i32, top: i32) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let s2 = stop.clone();
         // A zero-distance mouse move wakes a sleeping display.

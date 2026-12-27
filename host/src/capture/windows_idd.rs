@@ -11,9 +11,7 @@ use crate::display::OutputRegion;
 use std::time::{Duration, Instant};
 use windows::core::{Interface, HSTRING};
 use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, HANDLE, LUID, S_OK};
-use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Device1, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-};
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device1, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4, IDXGIKeyedMutex, DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE,
 };
@@ -25,9 +23,6 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 const RECHECK: Duration = Duration::from_millis(50);
 /// The driver holds a texture only while it queues a copy.
 const LOCK_MS: u32 = 20;
-/// Our own copies for the zero-copy path: more than the frames in flight (one
-/// waiting, one being encoded, the last one kept for repeats).
-const COPIES: usize = 5;
 
 struct Event(HANDLE);
 
@@ -72,35 +67,6 @@ struct Ring {
     ready: Event,
     reader: Option<Nv12Reader>,
     staging: Option<(ID3D11Texture2D, u32, u32)>,
-    copies: Vec<ID3D11Texture2D>,
-    next_copy: usize,
-}
-
-impl Ring {
-    /// The shared texture `from` copied (on the GPU) into one of our own, so
-    /// the driver gets its texture back at once.
-    fn copy(&mut self, from: &ID3D11Texture2D, width: u32, height: u32) -> Result<RawFrame, String> {
-        if self.copies.is_empty() {
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            // SAFETY: plain COM calls on live objects.
-            unsafe { from.GetDesc(&mut desc) };
-            desc.Usage = D3D11_USAGE_DEFAULT;
-            desc.BindFlags = (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32;
-            desc.CPUAccessFlags = 0;
-            desc.MiscFlags = 0;
-            for _ in 0..COPIES {
-                let mut t = None;
-                unsafe { self.d3d.device.CreateTexture2D(&desc, None, Some(&mut t)) }.map_err(|e| format!("CreateTexture2D: {e}"))?;
-                self.copies.push(t.ok_or("no texture")?);
-            }
-        }
-        let texture = self.copies[self.next_copy % self.copies.len()].clone();
-        self.next_copy = (self.next_copy + 1) % self.copies.len();
-        // SAFETY: same size and format, both on this device.
-        unsafe { self.d3d.context.CopyResource(&texture, from) };
-        let gpu = super::GpuFrame { device: self.d3d.device.clone(), context: self.d3d.context.clone(), texture, width, height };
-        Ok(RawFrame { width, height, data: Vec::new(), gpu: Some(std::sync::Arc::new(gpu)), nv12: false })
-    }
 }
 
 pub struct IddSource {
@@ -185,7 +151,7 @@ impl IddSource {
                     (false, None) => "BGRA on the CPU",
                 }
             );
-            Ok(Ring { generation: info.generation, d3d, textures, ready, reader, staging: None, copies: Vec::new(), next_copy: 0 })
+            Ok(Ring { generation: info.generation, d3d, textures, ready, reader, staging: None })
         }
     }
 
@@ -215,6 +181,15 @@ impl IddSource {
         }
         let ring = self.ring.as_mut().expect("just opened");
         let (texture, lock) = ring.textures.get(info.index as usize).cloned().ok_or("the driver named a frame that does not exist")?;
+        if self.zero_copy {
+            // The encoder locks it while it converts it.
+            self.counts.made += info.sequence.saturating_sub(self.sequence);
+            self.counts.taken += 1;
+            self.sequence = info.sequence;
+            let (device, context) = (ring.d3d.device.clone(), ring.d3d.context.clone());
+            let gpu = super::GpuFrame { device, context, texture, shared: Some(lock), width: info.width, height: info.height };
+            return Ok(Some(RawFrame { width: info.width, height: info.height, data: Vec::new(), gpu: Some(std::sync::Arc::new(gpu)), nv12: false }));
+        }
         // SAFETY: a texture is only read between AcquireSync and ReleaseSync.
         // Called through the vtable because a timeout is a success code.
         let got = unsafe { (Interface::vtable(&lock).AcquireSync)(lock.as_raw(), 0, LOCK_MS) };
@@ -226,15 +201,13 @@ impl IddSource {
         self.counts.taken += 1;
         self.sequence = info.sequence;
         let mut picture = Ok(None);
-        if self.zero_copy {
-            picture = ring.copy(&texture, info.width, info.height).map(Some);
-        } else if let Some(reader) = ring.reader.as_mut() {
+        if let Some(reader) = ring.reader.as_mut() {
             if let Err(e) = reader.submit(&texture, info.width, info.height) {
                 log::warn!("Display driver frames: GPU NV12 conversion failed ({e}); reading BGRA");
                 ring.reader = None;
             }
         }
-        if !self.zero_copy && ring.reader.is_none() {
+        if ring.reader.is_none() {
             picture = read_texture(&ring.d3d, &texture, &mut ring.staging, info.width, info.height).map(Some);
         }
         // SAFETY: we hold the lock. Releasing also submits the queued GPU work.

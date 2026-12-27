@@ -201,6 +201,7 @@ impl WgcSource {
             device: self.d3d.device.clone(),
             context: self.d3d.context.clone(),
             texture: dst,
+            shared: None,
             width: region.right,
             height: region.bottom,
         }))

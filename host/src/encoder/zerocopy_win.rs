@@ -132,7 +132,24 @@ impl Drop for D3d11Hw {
     }
 }
 
+// Safety: reference-counted libavutil buffers (the counts are atomic) around a
+// Direct3D device with multithread protection on.
+unsafe impl Send for D3d11Hw {}
+
 impl D3d11Hw {
+    /// The same device and pools again, for an encoder opened on another thread.
+    pub fn share(&self) -> Self {
+        // Safety: our own live references.
+        unsafe {
+            D3d11Hw {
+                d3d_dev: av_buffer_ref(self.d3d_dev),
+                qsv_dev: av_buffer_ref(self.qsv_dev),
+                d3d_frames: av_buffer_ref(self.d3d_frames),
+                qsv_frames: av_buffer_ref(self.qsv_frames),
+            }
+        }
+    }
+
     /// An ffmpeg D3D11VA device around `device`, a QSV device derived from it,
     /// and a pool of `w`x`h` NV12 textures (render targets, so the video
     /// processor can write them) derived to QSV.

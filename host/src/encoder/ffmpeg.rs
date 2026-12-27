@@ -258,12 +258,13 @@ struct Replacement {
 }
 
 impl Replacement {
-    fn start(cfg: Config) -> std::io::Result<Self> {
+    /// `hw`: for a zero-copy context, the pools it reads from.
+    fn start(cfg: Config, hw: Option<HwFrames>) -> std::io::Result<Self> {
         let (tx, opened) = std::sync::mpsc::channel();
         let open = cfg.clone();
         std::thread::Builder::new().name("displayswarm-encoder-open".into()).spawn(move || {
             // Nobody waiting any more: the unsent context is closed here.
-            let _ = tx.send(Inner::open(&open).map(SendInner).map_err(|e| e.to_string()));
+            let _ = tx.send(Inner::open_with(&open, hw.as_ref()).map(SendInner).map_err(|e| e.to_string()));
         })?;
         Ok(Replacement { cfg, started: std::time::Instant::now(), opened, ready: None })
     }
@@ -637,10 +638,12 @@ pub struct FfmpegEncoder {
     /// Bumped with `inner_gen`; `wzc` follows the config it was opened with.
     #[cfg(target_os = "windows")]
     wzc_gen: u64,
-    /// GPU frames are wanted. Only at constant quality (USB): a bitrate change
-    /// would reopen the zero-copy encoder and freeze the picture meanwhile.
+    /// GPU frames are wanted.
     #[cfg(target_os = "windows")]
     gpu_frames: bool,
+    /// The bitrate changed while zero-copy was on: `inner` still has the old one.
+    #[cfg(target_os = "windows")]
+    cpu_context_stale: bool,
     /// For the CPU copy of a GPU frame when zero-copy fails mid-stream.
     #[cfg(target_os = "windows")]
     scaler: crate::capture::scale::Scaler,
@@ -754,7 +757,9 @@ impl FfmpegEncoder {
                             #[cfg(target_os = "windows")]
                             wzc_gen: 0,
                             #[cfg(target_os = "windows")]
-                            gpu_frames: codec == "h264_qsv" && qp.is_some() && std::env::var("DISPLAYSWARM_ZEROCOPY").map_or(true, |v| v != "0"),
+                            gpu_frames: codec == "h264_qsv" && std::env::var("DISPLAYSWARM_ZEROCOPY").map_or(true, |v| v != "0"),
+                            #[cfg(target_os = "windows")]
+                            cpu_context_stale: false,
                             #[cfg(target_os = "windows")]
                             scaler: crate::capture::scale::Scaler::new(),
                         });
@@ -796,7 +801,7 @@ impl FfmpegEncoder {
         let Some(mut r) = self.replacement.take() else {
             let waiting = self.reinit_after.is_some_and(|t| std::time::Instant::now() < t);
             if let Some(kbps) = self.pending_bitrate.filter(|_| !waiting) {
-                match Replacement::start(Config { bitrate_kbps: kbps, ..self.cfg.clone() }) {
+                match Replacement::start(Config { bitrate_kbps: kbps, ..self.cfg.clone() }, self.zero_copy_pools()) {
                     Ok(r) => self.replacement = Some(r),
                     Err(e) => self.replacement_failed(kbps, &e.to_string()),
                 }
@@ -834,12 +839,41 @@ impl FfmpegEncoder {
             r.cfg.codec,
             r.started.elapsed().as_millis()
         );
-        close_in_background(SendInner(std::mem::replace(&mut self.inner, inner)));
+        self.packetizer.set_config(&inner.extradata());
+        let old = self.swap_context(inner);
+        close_in_background(SendInner(old));
         self.cfg = r.cfg;
-        self.inner_gen += 1;
-        self.packetizer.set_config(&self.inner.extradata());
         if self.pending_bitrate == Some(kbps) {
             self.pending_bitrate = None;
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn zero_copy_pools(&self) -> Option<HwFrames> {
+        self.wzc.as_ref().map(|z| z.import.hw().share())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn zero_copy_pools(&self) -> Option<HwFrames> {
+        None
+    }
+
+    /// Puts `inner` in place of the context in use and returns that one.
+    fn swap_context(&mut self, inner: Inner) -> Inner {
+        #[cfg(target_os = "windows")]
+        if let Some(z) = self.wzc.as_mut() {
+            self.cpu_context_stale = true;
+            return std::mem::replace(&mut z.inner, inner);
+        }
+        self.inner_gen += 1;
+        std::mem::replace(&mut self.inner, inner)
+    }
+
+    /// Forgets a context still being opened: it belongs to pools that are gone.
+    #[cfg(target_os = "windows")]
+    fn drop_replacement(&mut self) {
+        if let Some(ready) = self.replacement.take().and_then(|r| r.ready) {
+            close_in_background(ready);
         }
     }
 
@@ -971,6 +1005,7 @@ impl FfmpegEncoder {
             self.wzc = None;
         }
         if self.wzc.is_none() {
+            self.drop_replacement();
             let built = D3d11Import::new(g, self.cfg.width, self.cfg.height).and_then(|import| {
                 let inner = Inner::open_with(&self.cfg, Some(import.hw()))?;
                 Ok(WinZc { inner, import })
@@ -993,10 +1028,19 @@ impl FfmpegEncoder {
         }
         let pts = (frame.timestamp_us as i64).max(self.last_pts + 1);
         let z = self.wzc.as_mut().expect("just built");
-        let out = z
-            .import
-            .process(g)
-            .and_then(|surface| z.inner.encode_surface(surface, pts, want_idr));
+        // Only the conversion reads the captured picture.
+        let converted = match g.lock() {
+            Ok(_lock) => z.import.process(g),
+            Err(e) => {
+                // The driver took the monitor away; a new capture follows.
+                log::debug!("{}: frame skipped: {e}", self.cfg.codec);
+                if want_idr {
+                    self.idr.request();
+                }
+                return Ok(Vec::new());
+            }
+        };
+        let out = converted.and_then(|surface| z.inner.encode_surface(surface, pts, want_idr));
         match out {
             Ok(out) => {
                 self.last_pts = pts;
@@ -1004,6 +1048,7 @@ impl FfmpegEncoder {
             }
             Err(e) => {
                 log::warn!("{}: zero-copy frame failed ({e}); using CPU frames", self.cfg.codec);
+                self.drop_replacement();
                 self.wzc = None;
                 self.gpu_frames = false;
                 crate::capture::set_gpu_frames(false);
@@ -1037,6 +1082,14 @@ impl VideoEncoder for FfmpegEncoder {
             return self.encode_gpu(frame, &g);
         }
         check_frame(frame, self.cfg.width, self.cfg.height)?;
+        #[cfg(target_os = "windows")]
+        if std::mem::take(&mut self.cpu_context_stale) {
+            self.drop_replacement();
+            self.wzc = None;
+            self.inner = Inner::open(&self.cfg)?;
+            self.inner_gen += 1;
+            self.packetizer.set_config(&self.inner.extradata());
+        }
         let want_idr = self.prepare_frame(frame.timestamp_us);
 
         convert::to_nv12(
@@ -1246,6 +1299,60 @@ mod tests {
             println!("{kbps} kbps until frame {n}");
         }
         std::fs::write(std::env::var("DISPLAYSWARM_DUMP_OUT").unwrap(), out).unwrap();
+    }
+
+    /// The same on the zero-copy path, with frames from the display driver.
+    /// Adds a monitor. `DISPLAYSWARM_DUMP_OUT`: a file for the stream.
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore]
+    fn bench_bitrate_change_with_zero_copy() {
+        use crate::capture::{windows::WindowsCapturer, windows_idd::IddSource, ScreenCapturer};
+        use crate::display::virtual_monitor::VirtualMonitorProvider;
+        use std::time::Instant;
+        let _ = env_logger::builder().try_init();
+        let (w, h) = (1600u32, 720u32);
+        let mode = crate::display::model::Mode { width: w, height: h, refresh_mhz: 60_000 };
+        let monitor = crate::display::windows_idd::IddProvider.add(mode).expect("monitor");
+        std::thread::sleep(Duration::from_secs(1));
+        let place = monitor.locate().expect("place");
+        let _moving = crate::capture::windows_bench::Animation::start(place.region.x + 100, place.region.y);
+        let mut cap = WindowsCapturer::from_source(Box::new(IddSource::new(&place, place.driver_frames.unwrap()).expect("source")), w, h, None);
+        cap.set_gpu_frames(true);
+        let mut enc = FfmpegEncoder::try_new("h264_qsv", w, h, 60, 20_000, None).expect("h264_qsv");
+        let mut dump = std::env::var("DISPLAYSWARM_DUMP_OUT").ok().map(|p| std::fs::File::create(p).unwrap());
+        let (mut worst, mut n) = (Duration::ZERO, 0u32);
+        for (i, kbps) in [20_000u32, 9_000, 4_000, 16_000].into_iter().enumerate() {
+            enc.set_bitrate(kbps);
+            let (asked, mut changed, mut bytes) = (Instant::now(), None, 0usize);
+            // Two seconds more at each bitrate, to see that it is kept.
+            while changed.map_or(true, |t: Instant| t.elapsed() < Duration::from_secs(2)) {
+                assert!(asked.elapsed() < Duration::from_secs(20), "the change to {kbps} never came");
+                if i == 3 && enc.replacement.as_ref().is_some_and(|r| r.started.elapsed() > Duration::from_secs(4)) {
+                    enc.request_keyframe(); // an increase waits for one
+                }
+                let Some(frame) = cap.next_frame(Duration::from_millis(100)).unwrap() else { continue };
+                assert!(frame.gpu.is_some());
+                let t = Instant::now();
+                let out = enc.encode(&frame).expect("encode");
+                n += 1;
+                if n > 1 {
+                    worst = worst.max(t.elapsed()); // the first one opens the encoder
+                }
+                for p in &out {
+                    bytes += if changed.is_some() { p.data.len() } else { 0 };
+                    if let Some(f) = &mut dump {
+                        std::io::Write::write_all(f, &p.data).unwrap();
+                    }
+                }
+                if changed.is_none() && enc.cfg.bitrate_kbps == kbps {
+                    changed = Some(Instant::now());
+                }
+            }
+            println!("-> {kbps} kbps after {} ms, then {} kbps; {n} frames so far, slowest {} ms", asked.elapsed().as_millis() - 2000, bytes * 8 / 2000, worst.as_millis());
+        }
+        assert!(enc.takes_gpu_frames() && enc.wzc.is_some(), "fell back to CPU frames");
+        assert!(worst < Duration::from_millis(250), "a frame took {worst:?}");
     }
 
     /// What each Quick Sync mode does to the desktop: the compositor's frame
