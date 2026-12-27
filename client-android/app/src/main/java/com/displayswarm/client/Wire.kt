@@ -175,6 +175,8 @@ object Wire {
     const val HOST_STATE_AWAITING_PERMISSION = 1
     const val HOST_STATE_STREAMING = 2
     const val HOST_STATE_CAPTURE_FAILED = 3
+    /** Not a capture state: show the detail (this device's name on the PC) for a moment. */
+    const val HOST_STATE_IDENTIFY = 4
 
     const val FRAME_TYPE_CONFIG = 1 // SPS / PPS
     const val FRAME_TYPE_KEY = 2 // IDR

@@ -22,6 +22,8 @@ class NetworkClient(
     private val onSessionChanged: (ControlSession?) -> Unit = {},
     /** The effective device role changed (HelloAck or SetRole). */
     private val onRoleChanged: (RoleState) -> Unit = {},
+    /** The PC's Identify button: show this name for a moment. */
+    private val onIdentify: (name: String) -> Unit = {},
     /**
      * TLS with certificate pinning and pairing (the default for every network
      * connection). Null is plain TCP, for development against a host started
@@ -131,6 +133,7 @@ class NetworkClient(
                     onMetrics = onMetricsUpdated,
                     onEnded = { status -> endSession(status) },
                     onRole = onRoleChanged,
+                    onIdentify = onIdentify,
                     udpLink = sock.inetAddress?.let { sock.localAddress to it }
                 )
                 session = sess

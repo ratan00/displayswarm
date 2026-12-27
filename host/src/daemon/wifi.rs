@@ -40,7 +40,7 @@ pub async fn handle(core: &DaemonCore, op: &str, args: &Value) -> Result<Value, 
                 "status": if state.server.running { format!("Listening on {}", state.listen) } else { "Server stopped".into() },
                 "detail": match &offer {
                     Some(o) if o.pin.is_some() => format!("Pairing PIN {} ({} s left)", o.pin.as_deref().unwrap_or(""), o.remaining.as_secs()),
-                    _ => format!("{n} paired phone(s). A new phone asks for a PIN when it connects."),
+                    _ => format!("{n} paired {}.", if n == 1 { "device" } else { "devices" }),
                 },
                 "listen": state.listen,
                 "firewall": firewall::detect().map(|f| f.name()),

@@ -103,6 +103,8 @@ class ClientUiState(val settings: AppSettings) {
     var connected by mutableStateOf(false)
     var status by mutableStateOf("Disconnected")
     var metrics by mutableStateOf("")
+    /** This device's name on the PC while the PC's Identify button asks for it, else empty. */
+    var identify by mutableStateOf("")
     var role by mutableStateOf(RoleState())
     /** A cable to the PC is plugged in. */
     var usbReady by mutableStateOf(false)
@@ -200,6 +202,14 @@ fun ClientUi(state: ClientUiState, actions: ClientActions) = AppTheme {
             if (state.toolbarOpen) Toolbar(state, actions, Modifier.align(Alignment.TopStart))
         }
         if (state.chooserOpen) RoleChooser(state, actions)
+        if (state.connected && state.identify.isNotEmpty()) {
+            Text(
+                state.identify,
+                Modifier.align(Alignment.Center).padding(24.dp)
+                    .background(Scheme.primary, RoundedCornerShape(28.dp)).padding(horizontal = 40.dp, vertical = 28.dp),
+                fontSize = 40.sp, lineHeight = 48.sp, textAlign = TextAlign.Center, color = Scheme.onPrimary
+            )
+        }
     }
 }
 

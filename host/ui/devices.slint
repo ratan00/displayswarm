@@ -190,7 +190,7 @@ export component DeviceDetail inherits VerticalLayout {
         Rectangle { horizontal-stretch: 1; }
     }
 
-    if root.dev.flashing: Callout { text: "Look for the flashing screen."; }
+    if root.dev.flashing: Callout { text: "The device is showing its name. Update its DisplaySwarm app if nothing appears."; }
 
     Panel {
         title: "What this device does";
@@ -217,11 +217,16 @@ export component DeviceDetail inherits VerticalLayout {
         if root.dev.show-target: SettingRow {
             title: "PC monitor";
             subtitle: Platform.monitor-hint;
-            Field {
-                label: "PC monitor";
-                placeholder: "Ask";
-                text: root.dev.target-output;
-                accepted(t) => { root.set-target(t); }
+            HorizontalLayout {
+                spacing: 8px;
+                // Only Enter or Save keeps it, so show that something is waiting to be kept.
+                if monitor.text != root.dev.target-output: Btn { text: "Save"; clicked => { root.set-target(monitor.text); } }
+                monitor := Field {
+                    label: "PC monitor";
+                    placeholder: "Ask";
+                    text: root.dev.target-output;
+                    accepted(t) => { root.set-target(t); }
+                }
             }
         }
     }
@@ -310,7 +315,7 @@ export component DeviceDetail inherits VerticalLayout {
         spacing: 8px;
         if !root.forgetting: Btn { text: "Forget this device"; kind: ButtonKind.danger; clicked => { root.forgetting = true; } }
         if root.forgetting: Muted {
-            text: "Removes its role and settings from this PC.";
+            text: "Unpairs it and removes its role and settings.";
             vertical-alignment: center;
             horizontal-stretch: 1;
         }

@@ -31,6 +31,8 @@ class AoaManager(
     private val onMetricsUpdated: (SessionMetrics) -> Unit = {},
     /** The effective device role changed (HelloAck or SetRole). */
     private val onRoleChanged: (RoleState) -> Unit = {},
+    /** The PC's Identify button: show this name for a moment. */
+    private val onIdentify: (name: String) -> Unit = {},
     /** Called with the live [ControlSession] when a connection is established, and null when it ends. */
     private val onSessionChanged: (ControlSession?) -> Unit = {}
 ) {
@@ -290,7 +292,8 @@ class AoaManager(
                 onStatus = onStatusChanged,
                 onMetrics = onMetricsUpdated,
                 onEnded = { status -> endSession(status, gen) },
-                onRole = onRoleChanged
+                onRole = onRoleChanged,
+                onIdentify = onIdentify
             )
             session = sess
             onSessionChanged(sess)

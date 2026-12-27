@@ -22,7 +22,7 @@ use crate::protocol::wire::{
     BYE_PROTOCOL_ERROR, BYE_SERVER_STOPPING, BYE_VERSION_MISMATCH, CH_CONTROL, CH_INPUT, CH_VIDEO, CODEC_H264,
     HEADER_SIZE, HELLO_BUSY, HELLO_OK,
     HELLO_REJECTED, HELLO_VERSION_MISMATCH, HOST_STATE_AWAITING_PERMISSION,
-    HOST_STATE_CAPTURE_FAILED, HOST_STATE_STREAMING, MAGIC, MSG_HELLO, MSG_VIDEO_FRAME,
+    HOST_STATE_CAPTURE_FAILED, HOST_STATE_IDENTIFY, HOST_STATE_STREAMING, MAGIC, MSG_HELLO, MSG_VIDEO_FRAME,
     ROLE_UNSET, VERSION, VIDEO_FRAGMENT,
 };
 use crate::transport::{tls::TlsIdentity, NetGate};
@@ -174,6 +174,8 @@ enum SessionCmd {
     Settings(DeviceSettings),
     /// The host user sends a file to the phone.
     SendFile(std::path::PathBuf),
+    /// Have the phone show this name for a moment.
+    Identify(String),
     /// End the session.
     End(EndKind, String),
 }
@@ -609,6 +611,11 @@ impl SessionManager {
         }
     }
 
+    /// Has the device show its name. False if not connected.
+    pub fn identify(&self, device_id: &str, name: &str) -> bool {
+        self.lock_sessions().get(device_id).is_some_and(|e| e.cmd_tx.send(SessionCmd::Identify(name.to_string())).is_ok())
+    }
+
     /// Unpairs a phone and ends its session if that came in over the network. One
     /// over USB stays: the cable is what vouches for it. False if it was not paired.
     pub fn revoke(&self, device_id: &str) -> bool {
@@ -619,8 +626,10 @@ impl SessionManager {
         revoked
     }
 
-    /// Ends the device's session (if any) and forgets it.
+    /// Ends the device's session (if any), unpairs it and forgets it: a device
+    /// that is no longer in the list must not be able to come back on its own.
     pub fn forget(&self, device_id: &str) {
+        self.pairing.revoke(device_id);
         if let Some(e) = self.lock_sessions().get(device_id) {
             let _ = e.cmd_tx.send(SessionCmd::End(EndKind::ClientGone, "device forgotten on the host".into()));
         }
@@ -990,8 +999,14 @@ where
     // connections between the two, so half of them silently vanish into a
     // process that is not the one you think you are talking to. Refuse to start
     // instead, so a second instance fails loudly.
-    socket.bind(addr)?;
-    let listener = socket.listen(128)?;
+    // With SO_REUSEADDR it may be `listen` that finds the port taken.
+    let listener = socket.bind(addr).and_then(|()| socket.listen(128)).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AddrInUse {
+            format!("another program is using port {}; choose another one in Settings", addr.port())
+        } else {
+            e.to_string()
+        }
+    })?;
     // For the pairing code: a phone that scans it must find this listener.
     let _endpoint = EndpointGuard(manager.clone());
     if let Some(g) = &gate {
@@ -1230,6 +1245,8 @@ pub enum SessionState {
     },
     /// A role without video (drawing tablet, input pad) is running.
     InputOnly,
+    /// The device only plays the PC's sound.
+    SoundOnly,
     /// The session ended (or capture failed); the string says why.
     Disconnected(String),
 }
@@ -1244,6 +1261,7 @@ impl SessionState {
                 format!("Streaming, {fps} fps, {:.1} Mbps", *kbps as f32 / 1000.0)
             }
             SessionState::InputOnly => "Input only".into(),
+            SessionState::SoundOnly => "Sound only".into(),
             SessionState::Disconnected(why) => format!("Disconnected: {why}"),
         }
     }
@@ -1264,6 +1282,7 @@ impl SessionState {
                 ("Streaming".into(), client)
             }
             SessionState::InputOnly => ("Input only".into(), format!("{label}: input only, no video")),
+            SessionState::SoundOnly => ("Sound only".into(), format!("{label}: sound only, no video")),
             SessionState::Disconnected(reason) => {
                 ("Waiting for reconnect...".into(), format!("Disconnected: {reason}"))
             }
@@ -2669,6 +2688,9 @@ where
                     SessionCmd::SendFile(path) => {
                         let _ = svc_tx.send(ServiceEvent::SendFile(path));
                     }
+                    SessionCmd::Identify(name) => {
+                        let _ = ctrl_tx.send(Message::HostState { state: HOST_STATE_IDENTIFY, detail: name });
+                    }
                     SessionCmd::PhoneSetRole(v) => match Role::from_wire(v) {
                         Some(role) => {
                             if let Err(e) = apply_role(&env, &mut live, role, &record, &shared, &frame_tx, &region_tx, &ctrl_tx).await {
@@ -2754,7 +2776,11 @@ where
             if !input_only_reported || window_start.elapsed() >= Duration::from_secs(1) {
                 input_only_reported = true;
                 window_start = Instant::now();
-                report(SessionState::InputOnly, format!("{} input events", shared.injected.load(Ordering::Relaxed)));
+                if live.effective == Role::SoundOnly {
+                    report(SessionState::SoundOnly, "Idle".into());
+                } else {
+                    report(SessionState::InputOnly, format!("{} input events", shared.injected.load(Ordering::Relaxed)));
+                }
             }
             continue;
         };
@@ -4311,6 +4337,12 @@ mod tests {
         b.expect(|m| matches!(m, Message::VideoFrame(_))).await;
 
         // Forgetting a connected device ends its session and its record.
+        assert!(manager.identify("B", "Desk phone"));
+        match b.expect(|m| matches!(m, Message::HostState { state: HOST_STATE_IDENTIFY, .. })).await {
+            Message::HostState { detail, .. } => assert_eq!(detail, "Desk phone"),
+            _ => unreachable!(),
+        }
+        assert!(!manager.identify("nobody", "x"));
         manager.forget("B");
         b.expect(|m| matches!(m, Message::Bye { .. })).await;
         assert!(manager.record("B").is_none());
@@ -4713,7 +4745,8 @@ mod tests {
         assert_eq!(manager.session_count(), 1);
 
         // Unpairing ends the running session, and the token is worthless after it.
-        assert!(manager.revoke("dev1"));
+        manager.forget("dev1");
+        assert!(!manager.revoke("dev1"), "forgetting a device unpairs it too");
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let Message::Bye { reason, .. } = r.next().await.unwrap() {

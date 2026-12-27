@@ -56,6 +56,15 @@ class ControlSessionTest {
     }
 
     @Test
+    fun identifyShowsTheNameAndLeavesTheStatusAlone() {
+        val names = ArrayList<String>()
+        val s = ControlSession({}, { statuses += it }, {}, {}, onIdentify = { names += it })
+        s.onMessage(Message.HostState(Wire.HOST_STATE_IDENTIFY, "Desk phone"))
+        assertEquals(listOf("Desk phone"), names)
+        assertTrue(statuses.isEmpty())
+    }
+
+    @Test
     fun byePacketDecodesToNormalBye() {
         val bye = Wire.FrameReader(ByteArrayInputStream(session.byePacket())).next() as Message.Bye
         assertEquals(Wire.BYE_NORMAL, bye.reason)

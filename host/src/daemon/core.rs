@@ -54,6 +54,9 @@ struct DeviceWatch {
     asked: HashSet<String>,
 }
 
+/// The status of a server that ended as asked; any other text of a stopped one says what went wrong.
+const SERVER_STOPPED: &str = "Server stopped";
+
 pub struct DaemonCore {
     pub manager: Arc<SessionManager>,
     pub logs: LogBuffer,
@@ -122,7 +125,7 @@ impl DaemonCore {
             server: Mutex::new(ServerRun {
                 running: false,
                 stop_tx: None,
-                status: "Server stopped".into(),
+                status: SERVER_STOPPED.into(),
                 client_info: "No client connected".into(),
             }),
             stopped: Notify::new(),
@@ -317,7 +320,7 @@ impl DaemonCore {
                 s.running = false;
                 s.stop_tx = None;
                 s.status = match result {
-                    Ok(()) => "Server stopped".into(),
+                    Ok(()) => SERVER_STOPPED.into(),
                     Err(e) => format!("Server stopped: {e}"),
                 };
                 s.client_info = "No client connected".into();
@@ -438,6 +441,7 @@ impl DaemonCore {
             Request::Identify { device_id } => {
                 let rec = self.manager.record(&device_id).ok_or_else(|| format!("unknown device {device_id:?}"))?;
                 log::info!("Identify requested for {} ({device_id})", rec.name);
+                self.manager.identify(&device_id, &rec.name);
                 self.emit(Event::Identify { device_id, name: rec.name });
                 Ok(Response::Ok)
             }
@@ -506,7 +510,15 @@ impl DaemonCore {
         apply_skip_pairing(&self.manager, &new);
         self.emit_settings();
         let server_changed = (old.port, old.target_fps, old.bitrate_mbps) != (new.port, new.target_fps, new.bitrate_mbps);
-        if server_changed && lock(&self.server).running {
+        let (running, failed) = {
+            let s = lock(&self.server);
+            (s.running, !s.running && s.status != SERVER_STOPPED)
+        };
+        // It ended on an error (the port was taken); the new settings may be the cure.
+        if server_changed && failed {
+            self.start_server();
+        }
+        if server_changed && running {
             log::info!("Server settings changed; restarting the server");
             self.stop_server();
             let core = self.clone();
@@ -794,6 +806,32 @@ mod tests {
         let mut rx = core.subscribe();
         core.handle(Request::Identify { device_id: "dev1".into() }).await.unwrap();
         assert_eq!(rx.try_recv().unwrap(), Event::Identify { device_id: "dev1".into(), name: "Test phone".into() });
+    }
+
+    #[tokio::test]
+    async fn a_server_that_failed_starts_again_with_new_settings() {
+        let runner: Box<ServerRunner> = Box::new(|config, _manager, mut stop, _status| {
+            Box::pin(async move {
+                if config.port == 9999 {
+                    return Err("port taken".into());
+                }
+                let _ = stop.wait_for(|s| *s).await;
+                Ok(())
+            })
+        });
+        let manager = SessionManager::new(DeviceStore::in_memory(), server::Backends::default());
+        let core = DaemonCore::new(manager, runner, None, LogBuffer::new());
+        core.start_server();
+        assert!(core.wait_stopped(Duration::from_secs(5)).await);
+        assert!(core.server_info().status.contains("port taken"));
+        let settings = GlobalSettings { port: 9998, ..Default::default() };
+        core.handle(Request::SetGlobalSettings { settings }).await.unwrap();
+        assert!(core.server_info().running);
+        // One stopped on purpose stays stopped.
+        core.stop_server();
+        assert!(core.wait_stopped(Duration::from_secs(5)).await);
+        core.handle(Request::SetGlobalSettings { settings: GlobalSettings { port: 9997, ..Default::default() } }).await.unwrap();
+        assert!(!core.server_info().running);
     }
 
     #[tokio::test]

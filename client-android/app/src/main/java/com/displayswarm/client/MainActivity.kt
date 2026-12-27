@@ -528,6 +528,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, ClientActions 
             onStatusChanged = { status -> runOnUiThread { showStatus(status) } },
             onMetricsUpdated = { metrics -> runOnUiThread { ui.metrics = metrics.toHudString() } },
             onRoleChanged = { state -> runOnUiThread { showRole(state) } },
+            onIdentify = { name -> runOnUiThread { showIdentify(name) } },
             onSessionChanged = { session ->
                 aoaSession = session
                 if (session == null) runOnUiThread { ui.chooserOpen = false }
@@ -628,6 +629,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, ClientActions 
                 if (session == null) runOnUiThread { ui.chooserOpen = false }
             },
             onRoleChanged = { state -> runOnUiThread { showRole(state) } },
+            onIdentify = { name -> runOnUiThread { showIdentify(name) } },
             // TLS + pairing, unless the dev switch asks for plain TCP.
             security = if (scanned != null) scanned
             else if (wifiHosts.plainTcpForDev) null
@@ -711,6 +713,15 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, ClientActions 
         status.startsWith("Connecting") || status.startsWith("Securing") || status.startsWith("Pairing")
 
     /** Shows a transport status; the connect screen is up until a session is really established. */
+    private val hideIdentify = Runnable { ui.identify = "" }
+
+    /** The PC's Identify button: says which device this is, for a few seconds. */
+    private fun showIdentify(name: String) {
+        ui.identify = name.ifEmpty { "This device" }
+        main.removeCallbacks(hideIdentify)
+        main.postDelayed(hideIdentify, 5_000)
+    }
+
     private fun showStatus(status: String) {
         ui.status = status
         val connected = status.startsWith("Connected") || status.startsWith("Waiting") ||

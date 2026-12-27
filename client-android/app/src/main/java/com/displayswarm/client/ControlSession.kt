@@ -25,6 +25,8 @@ class ControlSession(
     private val onEnded: (status: String) -> Unit,
     /** The effective role changed (HelloAck, host SetRole or a request from this phone). */
     private val onRole: (RoleState) -> Unit = {},
+    /** The PC asks which device this is; the argument is its name there. */
+    private val onIdentify: (name: String) -> Unit = {},
     /** Network sessions: (our TCP address, the host's), for the UDP audio path; null over USB. */
     private val udpLink: Pair<java.net.InetAddress?, java.net.InetAddress>? = null,
 ) : VideoDecoder.Listener {
@@ -363,6 +365,7 @@ class ControlSession(
                 streaming = false
                 onStatus("Host capture failed" + if (msg.detail.isNotEmpty()) ": ${msg.detail}" else "")
             }
+            Wire.HOST_STATE_IDENTIFY -> onIdentify(msg.detail)
             else -> Log.w(TAG, "Unknown host state ${msg.state}: ${msg.detail}")
         }
     }

@@ -84,6 +84,15 @@ class HomeScreenTest {
         assertEquals(listOf<Pair<String, Any?>>("forgetHost" to office), called)
     }
 
+    @Test fun identifyIsShownWhileConnected() {
+        state.identify = "Desk phone"
+        state.connected = true
+        show()
+        rule.onNodeWithText("Desk phone").assertIsDisplayed()
+        rule.runOnIdle { state.connected = false }
+        rule.onNodeWithText("Desk phone").assertDoesNotExist()
+    }
+
     @Test fun theOtherWaysIn() {
         show()
         tap("Scan pairing code")

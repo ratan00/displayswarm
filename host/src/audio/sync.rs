@@ -117,7 +117,7 @@ impl AudioSyncHub {
     pub fn resync(&self) -> Result<(), String> {
         let mut g = self.lock();
         if !g.enabled {
-            return Err("Turn on \"Keep all phones' audio in sync\" and press Apply first".into());
+            return Err("Turn on \"Keep all devices' sound in sync\" and click Apply first".into());
         }
         if g.phones.len() < 2 {
             return Err("Sync needs at least two phones playing host audio".into());

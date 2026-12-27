@@ -79,7 +79,7 @@ mod portal {
 
     pub fn open_files(title: &str) -> Result<Vec<PathBuf>, String> {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
-        rt.block_on(open_files_async(title)).map_err(|e| format!("file chooser: {e}"))
+        rt.block_on(open_files_async(title)).map_err(|e| format!("Could not open the file picker. It needs xdg-desktop-portal, which most desktops include. ({e})"))
     }
 
     async fn open_files_async(title: &str) -> zbus::Result<Vec<PathBuf>> {

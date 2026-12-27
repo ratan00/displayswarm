@@ -238,6 +238,9 @@ pub const BYE_PROTOCOL_ERROR: u8 = 4;
 pub const HOST_STATE_AWAITING_PERMISSION: u8 = 1;
 pub const HOST_STATE_STREAMING: u8 = 2;
 pub const HOST_STATE_CAPTURE_FAILED: u8 = 3;
+/// Not a capture state: show `detail` (the device's name on the PC) for a moment,
+/// so the user can tell which device it is. Clients that do not know it ignore it.
+pub const HOST_STATE_IDENTIFY: u8 = 4;
 
 /// Input actions (same numbering as `protocol::ACTION_*`).
 pub const ACTION_DOWN: u8 = 0;

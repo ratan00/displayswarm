@@ -58,6 +58,8 @@ struct UiState {
     flashing: Option<String>,
     model: Option<Rc<VecModel<DeviceRow>>>,
     settings: GlobalSettings,
+    /// The form was filled in once; later updates leave unapplied edits alone.
+    settings_shown: bool,
     report: String,
     /// Which roles the desktop can do, from the daemon's state.
     roles: Vec<RoleInfo>,
@@ -193,6 +195,13 @@ fn render_devices(ui: &MainWindow) {
             .collect();
         let pending = s.devices.iter().position(|d| d.connected && d.role.is_none());
         let pending_name: SharedString = pending.map(|i| s.devices[i].display_name()).unwrap_or("").into();
+        let model = s.model.clone().expect("model is created at startup");
+        // The list is sorted by who is connected: keep the same device selected, not the same place.
+        let shown = ui.get_selected_device().clamp(0, (model.row_count() as i32 - 1).max(0));
+        let shown = model.row_data(shown as usize).and_then(|old| rows.iter().position(|r| r.id == old.id));
+        if let Some(i) = shown {
+            ui.set_selected_device(i as i32);
+        }
         // A device that just arrived without a role is shown, so its role picker is in view.
         if let Some(i) = pending {
             if ui.get_pending_device_name() != pending_name {
@@ -201,7 +210,6 @@ fn render_devices(ui: &MainWindow) {
         }
         ui.set_pending_device_name(pending_name);
 
-        let model = s.model.clone().expect("model is created at startup");
         let same_shape = model.row_count() == rows.len()
             && rows.iter().enumerate().all(|(i, r)| {
                 let old = model.row_data(i).expect("row in range");
@@ -219,23 +227,47 @@ fn render_devices(ui: &MainWindow) {
 
 fn apply_server(ui: &MainWindow, s: &ServerInfo) {
     ui.set_server_running(s.running);
+    // Every session writes the same status line; with several, it would jump between them.
+    let connected = STATE.with(|st| st.borrow().devices.iter().filter(|d| d.connected).count());
+    if s.running && connected > 1 {
+        ui.set_server_status(format!("{connected} devices connected").into());
+        ui.set_client_info("".into());
+        return;
+    }
     ui.set_server_status(s.status.as_str().into());
     ui.set_client_info(s.client_info.as_str().into());
 }
 
 fn apply_settings_fields(ui: &MainWindow, s: &GlobalSettings) {
-    ui.set_port_text(s.port.to_string().into());
-    ui.set_fps(s.target_fps as i32);
-    ui.set_bitrate_mbps(s.bitrate_mbps as i32);
-    let idx = s
-        .default_role
-        .as_deref()
-        .and_then(role_from_key)
-        .and_then(|r| Role::ALL.iter().position(|x| *x == r))
-        .map(|i| i as i32 + 1)
-        .unwrap_or(0);
-    ui.set_default_role_index(idx);
-    ui.set_audio_sync(s.audio_sync);
+    // Only what changed on the daemon, so that saving one setting (Skip pairing,
+    // the tray) does not undo edits in the form that wait for Apply.
+    let old = STATE.with(|st| {
+        let mut st = st.borrow_mut();
+        std::mem::replace(&mut st.settings_shown, true).then(|| st.settings.clone())
+    });
+    let changed = |same: fn(&GlobalSettings, &GlobalSettings) -> bool| old.as_ref().map_or(true, |o| !same(o, s));
+    if changed(|a, b| a.port == b.port) {
+        ui.set_port_text(s.port.to_string().into());
+    }
+    if changed(|a, b| a.target_fps == b.target_fps) {
+        ui.set_fps(s.target_fps as i32);
+    }
+    if changed(|a, b| a.bitrate_mbps == b.bitrate_mbps) {
+        ui.set_bitrate_mbps(s.bitrate_mbps as i32);
+    }
+    if changed(|a, b| a.default_role == b.default_role) {
+        let idx = s
+            .default_role
+            .as_deref()
+            .and_then(role_from_key)
+            .and_then(|r| Role::ALL.iter().position(|x| *x == r))
+            .map(|i| i as i32 + 1)
+            .unwrap_or(0);
+        ui.set_default_role_index(idx);
+    }
+    if changed(|a, b| a.audio_sync == b.audio_sync) {
+        ui.set_audio_sync(s.audio_sync);
+    }
     ui.set_skip_pairing(s.skip_pairing);
     STATE.with(|st| st.borrow_mut().settings = s.clone());
 }
@@ -283,7 +315,6 @@ fn apply_state(ui: &MainWindow, st: &StateInfo, full: bool) {
         .into(),
     );
     ui.set_start_on_login(st.start_on_login);
-    apply_server(ui, &st.server);
     if full {
         apply_settings_fields(ui, &st.settings);
     }
@@ -292,6 +323,7 @@ fn apply_state(ui: &MainWindow, st: &StateInfo, full: bool) {
         s.devices = st.devices.clone();
         s.roles = st.roles.clone();
     });
+    apply_server(ui, &st.server);
     record_history();
     render_devices(ui);
 }
@@ -791,12 +823,8 @@ fn wire_callbacks(ui: &MainWindow) {
     });
     ui.on_sync_audio_now({
         let weak = weak.clone();
-        let ui_weak = ui.as_weak();
         move || {
-            if let Some(ui) = ui_weak.upgrade() {
-                ui.set_settings_status("Re-measuring audio latency...".into());
-            }
-            call(&weak, Request::SyncAudioNow, |_| Some(UiMsg::Note("Audio re-synced".into())));
+            call(&weak, Request::SyncAudioNow, |_| Some(UiMsg::Note("Measuring the sound delay again\u{2026}".into())));
         }
     });
     ui.on_set_skip_pairing({

@@ -145,6 +145,7 @@ export component MainWindow inherits Window {
     in-out property <bool> server-running: false;
     in-out property <string> server-status: "";
     in-out property <string> client-info: "";
+    property <string> server-says: root.server-running || root.server-status != "Server stopped" ? root.server-status : "";
 
     // -- devices
     in-out property <[DeviceRow]> devices: [];
@@ -172,6 +173,14 @@ export component MainWindow inherits Window {
     in-out property <string> backend-text: "";
     in-out property <string> tray-text: "";
     in-out property <string> settings-status: "";
+    // The number of paired devices may have changed since.
+    changed tab => { if root.tab == 1 { root.refresh-wifi(); } }
+    // "Saved" is about the values it was shown for.
+    changed fps => { root.settings-status = ""; }
+    changed bitrate-mbps => { root.settings-status = ""; }
+    changed port-text => { root.settings-status = ""; }
+    changed default-role-index => { root.settings-status = ""; }
+    changed audio-sync => { root.settings-status = ""; }
 
     // -- Wi-Fi (filled by the wireless work through the "wifi" IPC command)
     in-out property <string> wifi-detail: "";
@@ -268,7 +277,8 @@ export component MainWindow inherits Window {
                             VerticalLayout { alignment: center; Dot { tint: root.server-tint; } }
                             SectionTitle { text: root.server-title; font-size: 14px; horizontal-stretch: 1; }
                         }
-                        if root.server-running && root.server-status != "": Muted { text: root.server-status; font-size: 12px; }
+                        // A server that stopped by itself says why.
+                        if root.server-says != "": Muted { text: root.server-says; font-size: 12px; }
                         if root.server-running && root.client-info != "": Muted { text: root.client-info; font-size: 12px; }
                         Btn {
                             text: root.server-running ? "Stop" : "Start";
@@ -299,7 +309,7 @@ export component MainWindow inherits Window {
                         alignment: center;
                         horizontal-stretch: 1;
                         Text { text: "DisplaySwarm"; color: Theme.text; font-size: 17px; font-weight: 600; }
-                        Text { text: root.server-running && root.server-status != "" ? root.server-status : root.server-title; color: Theme.muted; font-size: 12px; overflow: elide; }
+                        Text { text: root.server-says != "" ? root.server-says : root.server-title; color: Theme.muted; font-size: 12px; overflow: elide; }
                     }
                     VerticalLayout { alignment: center; Dot { tint: root.server-tint; } }
                     VerticalLayout {
