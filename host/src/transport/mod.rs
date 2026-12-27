@@ -8,6 +8,8 @@ pub mod spake2;
 pub mod tls;
 pub mod usb_driver;
 #[cfg(windows)]
+mod usbdk;
+#[cfg(windows)]
 mod winusb_control;
 
 use std::io;

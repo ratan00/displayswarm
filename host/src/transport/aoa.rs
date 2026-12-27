@@ -212,11 +212,31 @@ enum WinControl {
     Nusb(Interface),
     /// Opened directly: the parent has a vendor bus driver nusb cannot use.
     Direct(super::winusb_control::WinUsbControl),
+    /// No WinUSB interface at all (USB debugging off): the whole device,
+    /// taken from its drivers through UsbDk for the switch.
+    UsbDk(super::usbdk::Redirected),
+}
+
+/// Phones (by nusb instance id) UsbDk was tried on while they stay plugged
+/// in: taking a phone from its drivers interrupts MTP, so a phone that does
+/// not switch is not grabbed again on every poll. Forgotten when unplugged.
+#[cfg(target_os = "windows")]
+fn usbdk_tried() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    static TRIED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    TRIED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// An interface as the control-port chooser sees it:
 /// `(number, class, subclass, protocol, claimable)`.
 type IfaceTuple = (u8, u8, u8, u8, bool);
+
+/// Whether the UsbDk switch is possible on this machine.
+fn usbdk_ok() -> bool {
+    #[cfg(target_os = "windows")]
+    return super::usbdk::available();
+    #[cfg(not(target_os = "windows"))]
+    false
+}
 
 /// Order in which to try interfaces for sending the AOA requests: only the
 /// claimable ones, the ADB interface first (it is the one Windows binds to
@@ -294,12 +314,22 @@ impl ControlPort {
             }
         }
         match super::winusb_control::WinUsbControl::open_adb_interface(info.vendor_id(), info.product_id()) {
-            Ok(c) => Ok(Self { inner: WinControl::Direct(c) }),
-            Err(e) => {
-                errors.push(format!("ADB interface: {e}"));
-                Err(errors.join("; "))
+            Ok(c) => return Ok(Self { inner: WinControl::Direct(c) }),
+            Err(e) => errors.push(format!("ADB interface: {e}")),
+        }
+        let instance = info.instance_id().to_string_lossy().into_owned();
+        if looks_like_android(&ifaces) && super::usbdk::available() && usbdk_tried().insert(instance.clone()) {
+            let (vid, pid) = (info.vendor_id(), info.product_id());
+            match tokio::task::spawn_blocking(move || super::usbdk::redirect(vid, pid, &instance)).await {
+                Ok(Ok(r)) => {
+                    info!("USB: no WinUSB interface on {vid:04x}:{pid:04x}; switching it through UsbDk");
+                    return Ok(Self { inner: WinControl::UsbDk(r) });
+                }
+                Ok(Err(e)) => errors.push(format!("UsbDk: {e}")),
+                Err(e) => errors.push(format!("UsbDk: {e}")),
             }
         }
+        Err(errors.join("; "))
     }
 
     async fn vendor_in(&self, request: u8, length: u16) -> Result<Vec<u8>, TransferError> {
@@ -307,6 +337,13 @@ impl ControlPort {
         if let WinControl::Direct(c) = &self.inner {
             return c.vendor_in(request, length).map_err(|e| {
                 debug!("WinUSB control IN failed: {e}");
+                TransferError::Fault
+            });
+        }
+        #[cfg(target_os = "windows")]
+        if let WinControl::UsbDk(c) = &self.inner {
+            return c.vendor_in(request, length).map_err(|e| {
+                debug!("UsbDk control IN failed: {e}");
                 TransferError::Fault
             });
         }
@@ -321,7 +358,7 @@ impl ControlPort {
         #[cfg(target_os = "windows")]
         return match &self.inner {
             WinControl::Nusb(i) => i.control_in(req, USB_CONTROL_TIMEOUT).await,
-            WinControl::Direct(_) => unreachable!(),
+            WinControl::Direct(_) | WinControl::UsbDk(_) => unreachable!(),
         };
         #[cfg(not(target_os = "windows"))]
         self.device.control_in(req, USB_CONTROL_TIMEOUT).await
@@ -332,6 +369,13 @@ impl ControlPort {
         if let WinControl::Direct(c) = &self.inner {
             return c.vendor_out(request, index, data).map_err(|e| {
                 debug!("WinUSB control OUT failed: {e}");
+                TransferError::Fault
+            });
+        }
+        #[cfg(target_os = "windows")]
+        if let WinControl::UsbDk(c) = &self.inner {
+            return c.vendor_out(request, index, data).map_err(|e| {
+                debug!("UsbDk control OUT failed: {e}");
                 TransferError::Fault
             });
         }
@@ -346,7 +390,7 @@ impl ControlPort {
         #[cfg(target_os = "windows")]
         return match &self.inner {
             WinControl::Nusb(i) => i.control_out(req, USB_CONTROL_TIMEOUT).await,
-            WinControl::Direct(_) => unreachable!(),
+            WinControl::Direct(_) | WinControl::UsbDk(_) => unreachable!(),
         };
         #[cfg(not(target_os = "windows"))]
         self.device.control_out(req, USB_CONTROL_TIMEOUT).await
@@ -424,6 +468,12 @@ async fn perform_aoa_handshake(
 /// Scans connected USB devices and attempts to trigger AOA mode on any compatible device.
 /// Returns true if an AOA switch command was sent.
 async fn probe_and_switch_devices(devices: &[DeviceInfo], config: &AoaConfig) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let present: std::collections::HashSet<String> =
+            devices.iter().map(|d| d.instance_id().to_string_lossy().into_owned()).collect();
+        usbdk_tried().retain(|k| present.contains(k));
+    }
     for info in devices {
         // Hubs never speak AOA and opening them only produces permission noise.
         if info.class() == 0x09 {
@@ -455,7 +505,11 @@ async fn probe_and_switch_devices(devices: &[DeviceInfo], config: &AoaConfig) ->
                 let busy = ["0x80070005", "0x80070020"].iter().any(|code| e.to_string().contains(code));
                 let hint = if cfg!(target_os = "windows") {
                     if !ifaces.iter().any(|&(_, c, s, p, _)| is_adb_interface(c, s, p)) {
-                        "no WinUSB interface is available: turn on USB debugging so the ADB interface appears (or use Wi-Fi)"
+                        if usbdk_ok() {
+                            "no WinUSB interface is available and the UsbDk switch did not work: turn on USB debugging so the ADB interface appears (or use Wi-Fi)"
+                        } else {
+                            "no WinUSB interface is available: turn on USB debugging so the ADB interface appears, install UsbDk (https://github.com/daynix/UsbDk/releases) to switch without it, or use Wi-Fi"
+                        }
                     } else if busy {
                         "the adb server probably holds the ADB interface: run `adb kill-server` (or use Wi-Fi)"
                     } else {
