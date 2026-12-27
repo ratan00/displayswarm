@@ -31,11 +31,14 @@
 //!   written into the settings file, then the count is raised, and every VDD
 //!   monitor is re-created. Other phones' monitors blink and their capture is
 //!   rebuilt ([`VirtualMonitor::locate`] re-finds them).
-//! * Lowering the count removes the *last* monitors. A phone that leaves while
-//!   a later one still streams keeps its slot: its monitor is detached from the
-//!   desktop instead, and the count drops once the later phones are gone.
+//! * Every reload restarts the driver's host process, which Windows records as
+//!   a crash; after five it stops the device (problem code 43) until it is
+//!   restarted. So only adding reloads, and only when the driver lacks the
+//!   monitor or the mode: a phone that leaves has its monitor detached from
+//!   the desktop, and the next phone reuses it as it is.
 //! * The user's settings file is backed up before the first change and put back
-//!   byte for byte when the last phone leaves; a crash leaves the backup, which
+//!   byte for byte (on disk, no reload) when the last phone leaves; the driver
+//!   reads it at its next start. A crash leaves the backup, which
 //!   [`VddProvider::recover`] restores at the next start.
 //!
 //! Everything but [`VddSystem`]'s Windows implementation (`windows_vdd_sys`) is
@@ -83,6 +86,8 @@ pub const APPEAR_TIMEOUT: Duration = Duration::from_secs(15);
 /// After this long present but detached, the monitor is attached by hand.
 pub const ATTACH_AFTER: Duration = Duration::from_millis(1500);
 const POLL: Duration = Duration::from_millis(100);
+/// Spacing of attempts to restart a driver Windows stopped.
+const RESTART_RETRY: Duration = Duration::from_secs(60);
 
 // ---------------------------------------------------------------------------
 // Settings file (pure string editing, comment-aware)
@@ -270,6 +275,14 @@ pub fn check_driver(driver: Option<&DriverInfo>, allow_any_version: bool) -> Ava
     let Some(d) = driver else {
         return Availability::No(format!("{NOT_INSTALLED_PREFIX}the Virtual Display Driver is not installed."));
     };
+    if !d.running && d.problem == 43 {
+        return Availability::No(format!(
+            "Windows stopped the Virtual Display Driver after it restarted too often (Device Manager problem code 43). \
+             Disable and enable it in Device Manager (Display adapters), or run `pnputil /restart-device \"{}\"` as \
+             administrator.",
+            d.instance_id
+        ));
+    }
     if !d.running {
         return Availability::No(format!(
             "The Virtual Display Driver is installed but not running{}. Enable it in Device Manager (Display adapters) or reinstall it.",
@@ -520,6 +533,8 @@ struct Inner<S: VddSystem> {
     sys: S,
     state: Mutex<State>,
     allow_any_version: bool,
+    /// When [`VddProvider::availability`] last tried to restart a stopped driver.
+    last_restart_try: Mutex<Option<Instant>>,
     /// Tests release synchronously; the real host hands it to a thread (a
     /// release reloads the driver, which must not block a capture thread's
     /// join or the async runtime).
@@ -567,6 +582,7 @@ impl<S: VddSystem> VddProvider<S> {
                     targets: Vec::new(),
                 }),
                 allow_any_version,
+                last_restart_try: Mutex::new(None),
                 release_inline,
             }),
         }
@@ -581,14 +597,31 @@ impl<S: VddSystem> VddProvider<S> {
     }
 
     /// Startup: a previous run crashed while it had monitors, so the user's file
-    /// is still in the backup. Put it back and set the count it had.
+    /// is still in the backup. Put it back on disk and take the monitors that
+    /// run added off the desktop, without a reload (see [`Self::release`]).
     pub fn recover(&self) {
         let sys = &self.inner.sys;
         let Ok(original) = sys.read(&self.backup_path()) else { return };
         log::warn!("Restoring the Virtual Display Driver settings a previous DisplaySwarm run left changed");
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(e) = self.put_back(&mut st, &original) {
+        // What is on disk now is what the driver last loaded (it rewrites the
+        // file on a reload, and reads it when it starts).
+        let current = sys.read(&self.settings_path()).ok();
+        if let Err(e) = self.restore_file(&mut st, &original) {
             log::warn!("Could not restore the Virtual Display Driver settings: {}", e.summary());
+            return;
+        }
+        if current.is_some() {
+            st.loaded = current;
+        }
+        let all = sys.targets();
+        for t in vdd_targets(&all).into_iter().skip(effective_count(&original) as usize) {
+            if let Some(place) = t.place() {
+                match sys.detach(&place.gdi_name) {
+                    Ok(()) => log::info!("Took the virtual monitor {} a previous run left off the desktop", place.gdi_name),
+                    Err(e) => log::warn!("Could not take {} off the desktop: {e}", place.gdi_name),
+                }
+            }
         }
     }
 
@@ -615,23 +648,18 @@ impl<S: VddSystem> VddProvider<S> {
         true
     }
 
-    /// Writes the user's file back, sets its count, and writes it once more:
-    /// `SETDISPLAYCOUNT` makes the driver rewrite the file, which is then
-    /// replaced by the original bytes.
-    /// A failed reload is reported but does not stop the file from being put
-    /// back: the driver then picks the user's settings up at its next start.
-    fn put_back(&self, st: &mut State, original: &str) -> Result<(), DisplayError> {
+    /// Writes the user's file back byte for byte and forgets the slots. The
+    /// driver is not reloaded: it picks the file up at its next start, and
+    /// until then the monitors it has stay (detached), so `loaded` is kept.
+    fn restore_file(&self, st: &mut State, original: &str) -> Result<(), DisplayError> {
         let sys = &self.inner.sys;
-        let path = self.settings_path();
-        sys.write(&path, original).map_err(|e| io_err("restore the Virtual Display Driver settings", e))?;
-        let reloaded = self.reload(st, effective_count(original));
-        sys.write(&path, original).map_err(|e| io_err("restore the Virtual Display Driver settings", e))?;
+        sys.write(&self.settings_path(), original)
+            .map_err(|e| io_err("restore the Virtual Display Driver settings", e))?;
         sys.remove(&self.backup_path());
         st.original = None;
-        st.loaded = Some(original.to_string());
         st.slots = Slots::default();
         st.targets.clear();
-        reloaded
+        Ok(())
     }
 
     /// `SETDISPLAYCOUNT count`, spaced [`RELOAD_COOLDOWN`] after the previous
@@ -695,6 +723,18 @@ impl<S: VddSystem> VddProvider<S> {
         true
     }
 
+    /// At most one restart attempt per [`RESTART_RETRY`]: availability is
+    /// asked often, and without administrator rights every try fails.
+    fn may_try_restart(&self) -> bool {
+        let now = self.inner.sys.now();
+        let mut last = self.inner.last_restart_try.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| now.saturating_duration_since(t) < RESTART_RETRY) {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
+
     fn add_monitor(&self, mode: Mode, cancel: &AtomicBool) -> Result<VddMonitor<S>, DisplayError> {
         let sys = &self.inner.sys;
         let started = sys.now();
@@ -719,13 +759,24 @@ impl<S: VddSystem> VddProvider<S> {
         }
         let original = st.original.clone().unwrap_or_default();
         let before = sys.targets();
-        let count_before = st.slots.count();
         st.next_id += 1;
         let id = st.next_id;
         let connector = st.slots.take(id, mode);
+        // A monitor an earlier phone left (detached, see `release`) is reused
+        // as it is: reload only when the driver lacks the monitor or the mode.
+        let present = vdd_targets(&before).len() as u32;
         let needs_reload =
-            st.slots.count() != count_before || !st.loaded.as_deref().is_some_and(|loaded| offers(loaded, mode));
-        let settings = st.slots.settings(&original);
+            st.slots.count() > present || !st.loaded.as_deref().is_some_and(|loaded| offers(loaded, mode));
+        let mut settings = st.slots.settings(&original);
+        // Keep what the driver offers already (a rotated phone comes back with
+        // its other orientation), so flipping back needs no reload of its own.
+        if let Some(loaded) = st.loaded.as_deref() {
+            for l in listed_modes(loaded) {
+                if let Some(refresh_mhz) = l.refresh_mhz {
+                    settings = add_mode(&settings, Mode { width: l.width, height: l.height, refresh_mhz });
+                }
+            }
+        }
         let count = st.slots.count();
         let mut result = Ok(());
         if needs_reload {
@@ -810,6 +861,9 @@ impl<S: VddSystem> VddProvider<S> {
         let sys = &self.inner.sys;
         let start = sys.now();
         let mut attach_tried = false;
+        // A reused monitor is detached on purpose and Windows will not extend
+        // onto it by itself: attach it at once.
+        let attach_after = if reloaded { ATTACH_AFTER } else { Duration::ZERO };
         loop {
             if cancelled(cancel) {
                 return Err(cancelled_err());
@@ -837,7 +891,7 @@ impl<S: VddSystem> VddProvider<S> {
                     }
                     return Ok(t);
                 }
-                if !attach_tried && sys.now().saturating_duration_since(start) >= ATTACH_AFTER {
+                if !attach_tried && sys.now().saturating_duration_since(start) >= attach_after {
                     attach_tried = true;
                     if let Err(e) = sys.attach(t.target_id) {
                         log::warn!("Could not add the new virtual monitor to the desktop: {e}");
@@ -894,41 +948,29 @@ impl<S: VddSystem> VddProvider<S> {
         }
     }
 
-    /// Gives monitor `id` back: the count drops when it was the last one, the
-    /// monitor is detached when a later phone still holds a higher connector,
-    /// and the user's file comes back when nothing is left.
+    /// Gives monitor `id` back: it is taken off the desktop, and the user's file
+    /// comes back when nothing is left. The driver is never reloaded here.
+    /// Every `SETDISPLAYCOUNT` restarts the driver's host process, which
+    /// Windows counts as a crash; after five, it stops the device for good
+    /// (problem code 43) until someone restarts it. A reload per release
+    /// used that budget up within a few reconnects. The detached monitor
+    /// costs nothing, and the next phone reuses it without a reload.
     fn release(&self, id: u64) {
         let sys = &self.inner.sys;
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         let target = st.targets.iter().find(|(i, _)| *i == id).map(|(_, t)| *t);
         st.targets.retain(|(i, _)| *i != id);
-        let count_before = st.slots.count();
         let Some(connector) = st.slots.free(id) else { return };
+        let all = sys.targets();
+        if let Some(place) = target.and_then(|t| relocate(&all, t, connector)).and_then(|t| t.place()) {
+            if let Err(e) = sys.detach(&place.gdi_name) {
+                log::warn!("Could not take {} off the desktop: {e}", place.gdi_name);
+            }
+        }
         let Some(original) = st.original.clone() else { return };
         if st.slots.is_empty() {
-            if let Err(e) = self.put_back(&mut st, &original) {
+            if let Err(e) = self.restore_file(&mut st, &original) {
                 log::warn!("Virtual monitor released, but the driver settings were not restored: {}", e.summary());
-            }
-            return;
-        }
-        if st.slots.count() != count_before {
-            let settings = st.slots.settings(&original);
-            let count = st.slots.count();
-            let result = sys
-                .write(&self.settings_path(), &settings)
-                .map_err(|e| io_err("write the Virtual Display Driver settings", e))
-                .and_then(|()| self.reload(&mut st, count));
-            match result {
-                Ok(()) => st.loaded = Some(settings),
-                Err(e) => log::warn!("Virtual monitor released, but the driver kept it: {}", e.summary()),
-            }
-        } else {
-            // A later phone holds a higher connector: keep the monitor, off the desktop.
-            let all = sys.targets();
-            if let Some(place) = target.and_then(|t| relocate(&all, t, connector)).and_then(|t| t.place()) {
-                if let Err(e) = sys.detach(&place.gdi_name) {
-                    log::warn!("Could not take {} off the desktop: {e}", place.gdi_name);
-                }
             }
         }
     }
@@ -944,6 +986,22 @@ impl<S: VddSystem> VirtualMonitorProvider for VddProvider<S> {
         let mut driver = sys.driver();
         if driver.as_ref().is_some_and(|d| !d.running) && self.wait_for_reload() {
             driver = sys.driver();
+        }
+        // Still stopped with no reload of ours going on: Windows gave up
+        // restarting it (problem code 43 after too many host restarts). One
+        // device restart brings it back; it needs administrator rights.
+        if let Some(d) = driver.clone().filter(|d| !d.running && d.problem == 43 && self.may_try_restart()) {
+            match sys.restart_device(&d.instance_id) {
+                Ok(()) => {
+                    log::info!("Restarted the stopped Virtual Display Driver device (problem code {})", d.problem);
+                    let deadline = sys.now() + APPEAR_TIMEOUT;
+                    while sys.now() < deadline && !sys.driver().is_some_and(|d| d.running) {
+                        sys.sleep(POLL);
+                    }
+                    driver = sys.driver();
+                }
+                Err(e) => log::info!("Could not restart the stopped Virtual Display Driver device: {e}"),
+            }
         }
         let verdict = check_driver(driver.as_ref(), self.inner.allow_any_version);
         if !verdict.is_yes() {
@@ -1065,6 +1123,8 @@ pub mod fake {
         /// A reload leaves the driver without monitors (it "crashed").
         pub reload_breaks: bool,
         pub restarts: u32,
+        /// `restart_device` fails (no administrator rights).
+        pub restart_fails: bool,
         pub elapsed: Duration,
         /// The stopped driver runs again from this point in time.
         pub driver_back_at: Option<Duration>,
@@ -1102,6 +1162,7 @@ pub mod fake {
                     modes: HashMap::new(),
                     reload_breaks: false,
                     restarts: 0,
+                    restart_fails: false,
                     elapsed: Duration::ZERO,
                     driver_back_at: None,
                 }),
@@ -1211,7 +1272,14 @@ pub mod fake {
         }
         fn restart_device(&self, _instance_id: &str) -> Result<(), String> {
             let mut s = self.lock();
+            if s.restart_fails {
+                return Err("administrator rights are needed".into());
+            }
             s.restarts += 1;
+            if let Some(d) = s.driver.as_mut() {
+                d.running = true;
+                d.problem = 0;
+            }
             let xml = s.files[&Path::new(DIR).join(SETTINGS_FILE)].clone();
             s.reload_breaks = false;
             s.recreate(effective_count(&xml), &xml);
@@ -1426,11 +1494,59 @@ mod tests {
         assert_eq!((place.region.width, place.region.height), (1600, 720));
         assert_eq!(place.region.x, 3840, "right of the panel and the user's own VDD monitor");
         assert!(m.describe().contains("#2"));
+        let id = fake.lock().vdd_ids[1];
         drop(m);
         assert_eq!(fake.settings(), XML, "the user's file is back byte for byte");
         assert!(!fake.has_backup());
-        assert_eq!(fake.lock().commands.last().unwrap(), "SETDISPLAYCOUNT 1");
-        assert_eq!(fake.lock().vdd_ids.len(), 1);
+        assert_eq!(fake.lock().commands, vec!["SETDISPLAYCOUNT 2"], "a release never reloads the driver");
+        assert!(fake.lock().detached.contains(&id), "the monitor is off the desktop");
+    }
+
+    #[test]
+    fn reconnecting_reuses_the_detached_monitor_without_a_reload() {
+        let p = provider(FakeVdd::new(XML));
+        for _ in 0..5 {
+            let m = p.add(PHONE).unwrap();
+            let place = m.locate().expect("on the desktop");
+            assert_eq!((place.region.width, place.region.height), (1600, 720));
+            drop(m);
+        }
+        let fake = sys(&p);
+        assert_eq!(fake.lock().commands, vec!["SETDISPLAYCOUNT 2"], "one reload for five sessions");
+        assert_eq!(fake.settings(), XML);
+        assert!(!fake.has_backup());
+        // A phone with a mode the driver was not loaded with still needs one.
+        let m = p.add(TABLET).unwrap();
+        assert_eq!(fake.lock().commands.len(), 2);
+        assert!(m.locate().is_some());
+    }
+
+    #[test]
+    fn a_rotating_phone_reloads_once_per_orientation() {
+        let portrait = Mode { width: 720, height: 1600, refresh_mhz: 60_000 };
+        let landscape = Mode { width: 1600, height: 720, refresh_mhz: 60_000 };
+        let p = provider(FakeVdd::new(XML));
+        drop(p.add(portrait).unwrap());
+        drop(p.add(landscape).unwrap());
+        assert_eq!(sys(&p).lock().commands.len(), 2);
+        for _ in 0..3 {
+            drop(p.add(portrait).unwrap());
+            drop(p.add(landscape).unwrap());
+        }
+        assert_eq!(sys(&p).lock().commands.len(), 2, "both orientations stay loaded");
+        assert_eq!(sys(&p).settings(), XML);
+    }
+
+    #[test]
+    fn a_driver_that_restarted_meanwhile_is_reloaded_again() {
+        let p = provider(FakeVdd::new(XML));
+        drop(p.add(PHONE).unwrap());
+        // Restarted from the user's file: only its own monitor is left.
+        sys(&p).restart_device("x").unwrap();
+        assert_eq!(sys(&p).lock().vdd_ids.len(), 1);
+        let m = p.add(PHONE).unwrap();
+        assert_eq!(sys(&p).lock().commands.len(), 2, "the missing monitor is created again");
+        assert!(m.locate().is_some());
     }
 
     #[test]
@@ -1455,7 +1571,8 @@ mod tests {
         let fake = sys(&p);
         assert_eq!(fake.settings(), XML);
         assert!(!fake.has_backup());
-        assert_eq!(fake.lock().vdd_ids.len(), 1, "back to the driver's own monitor");
+        let extra = fake.lock().vdd_ids[1];
+        assert!(fake.lock().detached.contains(&extra), "off the desktop again");
     }
 
     #[test]
@@ -1500,9 +1617,10 @@ mod tests {
         assert!(third.locate().is_some());
         assert_eq!(effective_count(&sys(&p).settings()), 3);
         drop(second);
-        assert_eq!(effective_count(&sys(&p).settings()), 2, "the trailing slot went");
+        assert_eq!(sys(&p).lock().commands.len(), reloads, "still no reload");
         drop(third);
         assert_eq!(sys(&p).settings(), XML);
+        assert_eq!(sys(&p).lock().commands.len(), reloads);
     }
 
     #[test]
@@ -1584,21 +1702,30 @@ mod tests {
 
     #[test]
     fn a_crash_backup_is_restored_at_start() {
-        let fake = FakeVdd::new(XML);
+        // The killed run's file, loaded by the driver: two monitors, the phone's mode.
+        let ours = set_count(&add_mode(XML, PHONE), 2);
+        let fake = FakeVdd::new(&ours);
         {
             let mut s = fake.lock();
             let dir = std::path::Path::new(fake::DIR);
-            s.files.insert(dir.join(SETTINGS_FILE), set_count(&add_mode(XML, PHONE), 2));
             s.files.insert(dir.join(format!("{SETTINGS_FILE}{BACKUP_SUFFIX}")), XML.to_string());
         }
         let p = provider(fake);
         p.recover();
         assert_eq!(sys(&p).settings(), XML);
         assert!(!sys(&p).has_backup());
-        assert_eq!(sys(&p).lock().commands, vec!["SETDISPLAYCOUNT 1"]);
+        assert!(sys(&p).lock().commands.is_empty(), "no reload at start");
+        let ids = sys(&p).lock().vdd_ids.clone();
+        let (own, left) = (ids[0], ids[1]);
+        assert!(sys(&p).lock().detached.contains(&left), "the left-over monitor is off the desktop");
+        assert!(!sys(&p).lock().detached.contains(&own), "the user's own monitor is left alone");
         // Nothing to do the second time.
         p.recover();
-        assert_eq!(sys(&p).lock().commands.len(), 1);
+        assert!(sys(&p).lock().commands.is_empty());
+        // The driver still has the phone's monitor and mode: the next phone takes it as it is.
+        let m = p.add(PHONE).unwrap();
+        assert!(sys(&p).lock().commands.is_empty());
+        assert!(m.locate().is_some());
     }
 
     #[test]
@@ -1619,5 +1746,31 @@ mod tests {
         sys(&p).lock().driver.as_mut().unwrap().running = false;
         assert!(p.availability().reason().is_some());
         assert_eq!(sys(&p).lock().elapsed, Duration::ZERO);
+        assert_eq!(sys(&p).lock().restarts, 0, "a driver the user stopped is not restarted");
+    }
+
+    #[test]
+    fn a_driver_windows_gave_up_on_is_restarted() {
+        let stop = |p: &VddProvider<FakeVdd>| {
+            let mut s = sys(p).lock();
+            let d = s.driver.as_mut().unwrap();
+            d.running = false;
+            d.problem = 43;
+        };
+        let p = provider(FakeVdd::new(XML));
+        stop(&p);
+        assert!(p.availability().is_yes(), "{:?}", p.availability().reason());
+        assert_eq!(sys(&p).lock().restarts, 1);
+
+        // Without administrator rights: the message names the fix, and the
+        // restart is not retried on every question.
+        let p = provider(FakeVdd::new(XML));
+        sys(&p).lock().restart_fails = true;
+        stop(&p);
+        let why = p.availability();
+        assert!(why.reason().unwrap().contains("pnputil /restart-device"), "{why:?}");
+        assert!(p.may_try_restart() == false, "just tried");
+        sys(&p).sleep(RESTART_RETRY);
+        assert!(p.may_try_restart());
     }
 }
