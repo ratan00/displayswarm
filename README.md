@@ -32,8 +32,8 @@ One app, several devices at once, over USB or Wi-Fi. Free and open source, with 
    | PC | File |
    |---|---|
    | Arch, CachyOS, Manjaro | `.pkg.tar.zst`: `sudo pacman -U file` |
-   | Debian, Ubuntu | `.deb`: `sudo apt install ./file` |
-   | Any Linux | `.AppImage`: `chmod +x` and run ([USB needs one more step](#usb-with-the-appimage)) |
+   | Debian 13 | `.deb`: `sudo apt install ./file` |
+   | Ubuntu 24.04 or newer, other recent Linux | `.AppImage`: `chmod +x` and run ([USB needs one more step](#usb-with-the-appimage)) |
    | Windows 10/11 | `.zip`: unzip and run `displayswarm.exe` |
 
 2. Open both apps. Plug in the USB cable, or click **Show pairing code** on the PC and scan it with the phone.
