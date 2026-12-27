@@ -50,6 +50,7 @@ PowerShell; needs the MSVC build tools, LLVM, and the BtbN `win64-gpl-shared` FF
 $env:FFMPEG_DIR = 'C:\deps\ffmpeg'                   # contains bin\, lib\, include\
 $env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
 $env:PATH = "$env:FFMPEG_DIR\bin;$env:PATH"          # so the exes find the DLLs
+$env:CMAKE_POLICY_VERSION_MINIMUM = '3.5'            # only CMake 4 and newer need it
 cd host; cargo build --release
 cd ..; packaging\windows\package.ps1                 # the zip
 ```
