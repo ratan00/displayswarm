@@ -109,7 +109,7 @@ fn role_labels(roles: &[RoleInfo]) -> Vec<SharedString> {
         .iter()
         .map(|r| {
             let unavailable = roles.iter().any(|i| i.role == role_key(*r) && !i.available);
-            SharedString::from(if unavailable { format!("{} (not available here)", r.label()) } else { r.label().to_string() })
+            SharedString::from(if unavailable { format!("{} (unavailable)", r.label()) } else { r.label().to_string() })
         })
         .collect()
 }
@@ -363,9 +363,20 @@ fn apply(ui: &MainWindow, msg: UiMsg) {
         }
         UiMsg::Wifi(v) => {
             let field = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
-            ui.set_wifi_status(field("status").into());
             ui.set_wifi_detail(field("detail").into());
             ui.set_wifi_firewall(field("firewall").into());
+            let pin = field("pin");
+            if !pin.is_empty() && ui.get_pairing_pin() != pin.as_str() {
+                // Ask again once it has run out, which takes the PIN down.
+                let left = v.get("pin_secs").and_then(|x| x.as_u64()).unwrap_or(0);
+                let weak = ui.as_weak();
+                slint::Timer::single_shot(Duration::from_secs(left + 1), move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.invoke_refresh_wifi();
+                    }
+                });
+            }
+            ui.set_pairing_pin(pin.into());
             // Scanned, cancelled or expired: a code that no longer works must not stay up.
             if !v.get("qr").and_then(|x| x.as_bool()).unwrap_or(false) {
                 ui.set_pairing_qr(slint::Image::default());
@@ -871,6 +882,7 @@ fn wire_callbacks(ui: &MainWindow) {
         move || {
             if let Some(ui) = weak.upgrade() {
                 ui.set_pairing_qr(slint::Image::default());
+                ui.set_pairing_pin("".into());
             }
             call(&weak, Request::Wifi { op: "cancel_pairing".into(), args: serde_json::Value::Null }, |_| None);
         }

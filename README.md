@@ -76,7 +76,7 @@ The rule only grants access to the logged-in user while the phone is plugged in,
 
 A phone pairs once per PC. Either way needs you at both screens:
 
-- **Code:** on the PC open Settings > Wi-Fi > **Show pairing code**, then tap **Scan pairing code** in the app. The code carries the PC's certificate fingerprint and a one-time secret, works for one phone and runs out after 3 minutes. On a PC without a desktop, `displayswarm-hostd --pair-qr` prints it in the terminal.
+- **Code:** on the PC click **Show pairing code** on the Devices page, then tap **Scan pairing code** in the app. The code carries the PC's certificate fingerprint and a one-time secret, works for one phone and runs out after 3 minutes. On a PC without a desktop, `displayswarm-hostd --pair-qr` prints it in the terminal.
 - **PIN:** pick the PC in the app's list and type the PIN the PC shows. The PIN is checked with SPAKE2, so it cannot be recovered from the network traffic.
 
 The connection is TLS, and the phone refuses a PC whose certificate changed. USB sessions do not pair: they need the cable and Android's accessory prompt. "Skip pairing" lets any device on the network see the screen and control the PC; leave it off unless you trust everyone on it.
@@ -102,11 +102,9 @@ cd ..; packaging\windows\package.ps1                 # the zip
 
 ## Screenshots
 
-The host window on the PC: connected devices on the left, the selected device's role, live stats and settings on the right. It follows the desktop's light or dark theme.
+The host window on the PC: connected devices on the left, the selected device's role, live stats and settings on the right. It uses the same dark look as the Android app.
 
-![DisplaySwarm host window, light theme](docs/screenshots/host.png)
-
-![DisplaySwarm host window, dark theme](docs/screenshots/host-dark.png)
+![DisplaySwarm host window](docs/screenshots/host.png)
 
 The Android app, choosing what the device does (mirror, extend, mirror one window, drawing tablet, input pad):
 

@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <!-- The launcher icon of the Android app (ic_launcher_foreground.xml). -->
+  <rect width="256" height="256" rx="60" fill="#1c71d8"/>
+  <g transform="translate(-81.5 -85) scale(3.9)" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+    <path fill="#fff" fill-opacity=".4" stroke="none" d="M32,38 H68 V44 H63 C58,44 55,47 55,52 V60 H32 Z"/>
+    <path fill="#fff" fill-opacity=".4" stroke="none" d="M63,49 H74 C75.7,49 77,50.3 77,52 V73 C77,74.7 75.7,76 74,76 H63 C61.3,76 60,74.7 60,73 V52 C60,50.3 61.3,49 63,49 Z"/>
+    <path d="M56,62 H33 C31.3,62 30,60.7 30,59 V39 C30,37.3 31.3,36 33,36 H67 C68.7,36 70,37.3 70,39 V43"/>
+    <path d="M46,62 V71 M37,71 H55"/>
+    <path stroke-width="3.5" d="M63,49 H74 C75.7,49 77,50.3 77,52 V73 C77,74.7 75.7,76 74,76 H63 C61.3,76 60,74.7 60,73 V52 C60,50.3 61.3,49 63,49 Z"/>
+    <path stroke-width="2.5" d="M66,71 H71"/>
+  </g>
+</svg>

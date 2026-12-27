@@ -1,0 +1,394 @@
+import { Theme, Icons } from "theme.slint";
+import { ActionTile, Btn, ButtonKind, Body, Callout, Chip, Divider, Dot, Field, Icon, IconTile, Muted, Panel, SectionTitle, Select, SettingRow, ToggleRow } from "widgets.slint";
+
+// One device. Everything is preformatted by the UI process; the toggles are
+// the DeviceSettings fields the host implements.
+export struct DeviceRow {
+    id: string,
+    name: string,
+    // Index into `role-names`, or -1 while no role has been chosen.
+    role-index: int,
+    state: string,
+    connected: bool,
+    needs-role: bool,
+    // "USB", "Network" or "".
+    transport: string,
+    // "2400x1080@120Hz" or "".
+    resolution: string,
+    fps-text: string,
+    latency-text: string,
+    bitrate-text: string,
+    // SVG path data for the sparklines (viewbox 120 x 28), empty without data.
+    latency-path: string,
+    bitrate-path: string,
+    audio-out: bool,
+    // 0 Auto, 1 Maximum, 2 Balanced, 3 Data saver.
+    quality-index: int,
+    audio-mode: int,
+    delay-host: bool,
+    mic: bool,
+    clipboard: bool,
+    battery-saver: bool,
+    auto-scale: bool,
+    panel-off: bool,
+    // Only PhonePrimary has a panel to turn off.
+    show-panel-off: bool,
+    // Mirror / Tablet: the host monitor (connector name), "" = ask.
+    target-output: string,
+    show-target: bool,
+    flashing: bool,
+}
+
+// Wording and actions that differ by operating system; filled in from Rust at
+// startup so the same window does not talk about eDP-1 on Windows.
+export global Platform {
+    in-out property <string> monitor-hint: "e.g. eDP-1; empty asks each time";
+    in-out property <string> scale-hint: "Sets the monitor's scale from the device's density. Applies on the next connection.";
+    // The full explanation for every unavailable role, shown once under the role cards.
+    in-out property <string> role-notice: "";
+    // What the notice's button copies; empty hides the button.
+    in-out property <string> role-notice-copy: "";
+    callback copy-text(string);
+}
+
+export component DeviceListItem inherits ActionTile {
+    in property <DeviceRow> dev;
+    in property <string> role-name;
+    icon: Icons.phone;
+    title: root.dev.name;
+    detail: root.dev.flashing ? "Identifying\u{2026}"
+        : !root.dev.connected ? "Not connected"
+        : root.dev.needs-role ? "Choose what it does"
+        : root.dev.transport != "" ? root.role-name + " \u{b7} " + root.dev.transport
+        : root.role-name;
+    VerticalLayout {
+        alignment: center;
+        Dot { tint: (root.dev.connected && root.dev.needs-role) || root.dev.flashing ? Theme.warn : root.dev.connected ? Theme.ok : Theme.outline; }
+    }
+}
+
+component StatTile inherits Rectangle {
+    in property <string> caption;
+    in property <string> value;
+    in property <string> path;
+    border-radius: 14px;
+    background: Theme.raised;
+    min-width: 110px;
+    preferred-width: 110px;
+    horizontal-stretch: 1;
+    VerticalLayout {
+        padding: 12px;
+        spacing: 4px;
+        alignment: start;
+        Muted { text: root.caption; font-size: 12px; }
+        Text { text: root.value == "" ? "\u{2013}" : root.value; color: Theme.text; font-size: 18px; font-weight: 600; overflow: elide; }
+        if root.path != "": Path {
+            height: 28px;
+            viewbox-width: 120;
+            viewbox-height: 28;
+            commands: root.path;
+            stroke: Theme.accent;
+            stroke-width: 1.5px;
+        }
+    }
+}
+
+// Two of the roles, side by side.
+component RolePair inherits HorizontalLayout {
+    in property <int> first;
+    in property <int> count: 2;
+    in property <int> current;
+    in property <[string]> titles;
+    in property <[string]> blurbs;
+    in property <[bool]> available;
+    in property <[string]> reasons;
+    callback chosen(int);
+    spacing: 10px;
+    for n in root.count: ActionTile {
+        property <int> role: root.first + n;
+        property <bool> usable: root.available[self.role];
+        // Choosing one that cannot run explains why.
+        horizontal-stretch: 1;
+        min-width: 120px;
+        preferred-width: 120px;
+        background: self.current ? Theme.selected : Theme.raised;
+        opacity: self.usable ? 1.0 : 0.55;
+        icon: Icons.roles[self.role];
+        title: root.titles[self.role];
+        detail: self.usable ? root.blurbs[self.role] : root.reasons[self.role];
+        current: self.role == root.current;
+        clicked => { root.chosen(self.role); }
+    }
+    if root.count == 1: Rectangle {
+        horizontal-stretch: 1;
+        min-width: 120px;
+        preferred-width: 120px;
+    }
+}
+
+export component DeviceDetail inherits VerticalLayout {
+    in property <DeviceRow> dev;
+    in property <[string]> role-titles;
+    in property <[bool]> role-available;
+    in property <[string]> role-reasons;
+    callback set-role(int);
+    callback toggle-setting(int, bool);
+    callback set-quality(int);
+    callback set-audio-mode(int);
+    callback set-target(string);
+    callback disconnect();
+    callback forget();
+    callback identify();
+    callback send-file();
+
+    // The app's own descriptions of the roles.
+    property <[string]> blurbs: [
+        "Show a copy of the PC's screen",
+        "More desktop space beside the PC's screen",
+        "Show one window of the PC",
+        "The phone becomes the main screen",
+        "Pen and touch input only, no video",
+        "Touchpad and keyboard only, no video",
+        "Play the PC's sound, no video",
+    ];
+    property <bool> forgetting: false;
+
+    spacing: 14px;
+
+    HorizontalLayout {
+        spacing: 14px;
+        VerticalLayout {
+            alignment: center;
+            IconTile {
+                width: 52px;
+                height: 52px;
+                border-radius: 16px;
+                icon: Icons.phone;
+                background: root.dev.connected ? Theme.selected : Theme.tile;
+                tint: root.dev.connected ? Theme.on-selected : Theme.muted;
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Text { text: root.dev.name; color: Theme.text; font-size: 22px; font-weight: 600; overflow: elide; }
+            Muted { text: root.dev.state; }
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 6px;
+            if root.dev.transport != "": Chip { text: root.dev.transport; }
+            if root.dev.resolution != "": Chip { text: root.dev.resolution; }
+        }
+    }
+    if root.dev.connected: HorizontalLayout {
+        spacing: 8px;
+        Btn { text: "Send file\u{2026}"; clicked => { root.send-file(); } }
+        Btn { text: "Identify"; clicked => { root.identify(); } }
+        Btn { text: "Disconnect"; kind: ButtonKind.danger; clicked => { root.disconnect(); } }
+        Rectangle { horizontal-stretch: 1; }
+    }
+
+    if root.dev.flashing: Callout { text: "Look for the flashing screen."; }
+
+    Panel {
+        title: "What this device does";
+        subtitle: root.dev.needs-role ? "Choose one to start using it." : "";
+        VerticalLayout {
+            spacing: 10px;
+            for pair in 4: RolePair {
+                first: pair * 2;
+                count: pair == 3 ? 1 : 2;
+                current: root.dev.role-index;
+                titles: root.role-titles;
+                blurbs: root.blurbs;
+                available: root.role-available;
+                reasons: root.role-reasons;
+                chosen(r) => { root.set-role(r); }
+            }
+        }
+        if Platform.role-notice != "": Callout {
+            text: Platform.role-notice;
+            tint: Theme.accent;
+            action: Platform.role-notice-copy != "" ? "Copy install command" : "";
+            activated => { Platform.copy-text(Platform.role-notice-copy); }
+        }
+        if root.dev.show-target: SettingRow {
+            title: "PC monitor";
+            subtitle: Platform.monitor-hint;
+            Field {
+                label: "PC monitor";
+                placeholder: "Ask";
+                text: root.dev.target-output;
+                accepted(t) => { root.set-target(t); }
+            }
+        }
+    }
+
+    if root.dev.connected && root.dev.fps-text != "": Panel {
+        title: "Live";
+        HorizontalLayout {
+            spacing: 10px;
+            StatTile { caption: "Latency"; value: root.dev.latency-text; path: root.dev.latency-path; }
+            StatTile { caption: "Bitrate"; value: root.dev.bitrate-text; path: root.dev.bitrate-path; }
+            StatTile { caption: "Frame rate"; value: root.dev.fps-text; }
+        }
+    }
+
+    Panel {
+        title: "Picture and sound";
+        SettingRow {
+            title: "Picture quality";
+            subtitle: "Auto adapts to the connection.";
+            Select {
+                label: "Picture quality";
+                model: ["Auto (adaptive)", "Maximum quality", "Balanced", "Data saver"];
+                current-index: root.dev.quality-index;
+                selected(i) => { root.set-quality(i); }
+            }
+        }
+        Divider { }
+        ToggleRow {
+            title: "Play the PC's sound on the device";
+            checked: root.dev.audio-out;
+            toggled(v) => { root.toggle-setting(0, v); }
+        }
+        if root.dev.audio-out: SettingRow {
+            title: "Where the sound goes";
+            subtitle: root.dev.audio-mode == 0 ? "Pick the device in the PC's sound settings." : "";
+            Select {
+                label: "Where the sound goes";
+                model: ["A separate output", "Device and PC speakers", "Device only"];
+                current-index: root.dev.audio-mode;
+                selected(i) => { root.set-audio-mode(i); }
+            }
+        }
+        if root.dev.audio-out && root.dev.audio-mode == 1: ToggleRow {
+            title: "Delay the PC speakers";
+            subtitle: "So the PC and the device sound together.";
+            checked: root.dev.delay-host;
+            toggled(v) => { root.toggle-setting(8, v); }
+        }
+        Divider { }
+        ToggleRow {
+            title: "Use the device's microphone";
+            subtitle: "Appears as a microphone on this PC.";
+            checked: root.dev.mic;
+            toggled(v) => { root.toggle-setting(1, v); }
+        }
+    }
+
+    Panel {
+        title: "Extras";
+        ToggleRow {
+            title: "Shared clipboard";
+            checked: root.dev.clipboard;
+            toggled(v) => { root.toggle-setting(2, v); }
+        }
+        ToggleRow {
+            title: "Battery saver";
+            subtitle: "Lower frame rate and bitrate while the device is on battery.";
+            checked: root.dev.battery-saver;
+            toggled(v) => { root.toggle-setting(3, v); }
+        }
+        ToggleRow {
+            title: "Scale the screen to the device";
+            subtitle: Platform.scale-hint;
+            checked: root.dev.auto-scale;
+            toggled(v) => { root.toggle-setting(9, v); }
+        }
+        if root.dev.show-panel-off: ToggleRow {
+            title: "Turn the PC's own screen off";
+            subtitle: "While the device is the main screen.";
+            checked: root.dev.panel-off;
+            toggled(v) => { root.toggle-setting(4, v); }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        if !root.forgetting: Btn { text: "Forget this device"; kind: ButtonKind.danger; clicked => { root.forgetting = true; } }
+        if root.forgetting: Muted {
+            text: "Removes its role and settings from this PC.";
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+        if root.forgetting: Btn { text: "Keep"; clicked => { root.forgetting = false; } }
+        if root.forgetting: Btn { text: "Forget"; kind: ButtonKind.danger; clicked => { root.forgetting = false; root.forget(); } }
+        if !root.forgetting: Rectangle { horizontal-stretch: 1; }
+    }
+}
+
+// The code or PIN on offer; both work when both were asked for.
+export component PairingPanel inherits Panel {
+    in property <image> qr;
+    in property <string> pin;
+    callback cancel();
+    title: "Add a phone or tablet";
+    if root.qr.width > 0: HorizontalLayout {
+        alignment: center;
+        Rectangle {
+            width: 280px;
+            height: 280px;
+            border-radius: 16px;
+            background: white;
+            Image {
+                width: 264px;
+                height: 264px;
+                source: root.qr;
+                image-rendering: pixelated;
+                accessible-role: image;
+                accessible-label: "Pairing code";
+            }
+        }
+    }
+    if root.qr.width > 0: Body {
+        text: "In the DisplaySwarm app, tap \"Scan pairing code\" and point the camera here. The code works once and runs out after a few minutes.";
+        color: Theme.muted;
+        horizontal-alignment: center;
+    }
+    if root.pin != "": Text {
+        text: root.pin;
+        color: Theme.accent;
+        font-size: 52px;
+        font-weight: 700;
+        letter-spacing: 8px;
+        horizontal-alignment: center;
+        accessible-label: "Pairing PIN " + root.pin;
+    }
+    if root.pin != "": Body {
+        text: root.qr.width > 0 ? "Or pick this PC from the app's list and type this PIN."
+            : "In the DisplaySwarm app, pick this PC from the list and type this PIN. It runs out after a few minutes.";
+        color: Theme.muted;
+        horizontal-alignment: center;
+    }
+    HorizontalLayout {
+        alignment: center;
+        Btn { text: "Cancel"; clicked => { root.cancel(); } }
+    }
+}
+
+component Step inherits HorizontalLayout {
+    in property <string> number;
+    in property <string> text;
+    spacing: 12px;
+    VerticalLayout {
+        alignment: center;
+        Rectangle {
+            width: 28px;
+            height: 28px;
+            border-radius: 14px;
+            background: Theme.tile;
+            Text { text: root.number; color: Theme.on-tile; font-size: 13px; font-weight: 600; }
+        }
+    }
+    Body { text: root.text; vertical-alignment: center; horizontal-stretch: 1; }
+}
+
+export component Welcome inherits Panel {
+    title: "Use a phone or tablet as a screen";
+    Step { number: "1"; text: "Install the DisplaySwarm app on the phone and open it."; }
+    Step { number: "2"; text: "Plug it in by USB, or put it on the same network as this PC."; }
+    Step { number: "3"; text: "On Wi-Fi, click \"Show pairing code\" here and scan it with the app."; }
+}
