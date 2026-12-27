@@ -90,7 +90,7 @@ mod tests {
         assert!(c.role_support(Role::Tablet).is_yes());
         let extend = c.role_support(Role::Extend);
         assert!(!extend.is_yes(), "no virtual display driver installed");
-        assert!(extend.reason().unwrap().contains("Virtual Display Driver"), "{extend:?}");
+        assert!(extend.reason().unwrap().contains("Set up virtual display"), "{extend:?}");
         assert!(!c.role_support(Role::PhonePrimary).is_yes(), "needs the virtual monitor too");
     }
 

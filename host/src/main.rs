@@ -25,6 +25,7 @@ use tokio::runtime::Handle;
 
 use displayswarm_host::daemon::{self, logging, DaemonOptions};
 use displayswarm_host::devices::{Role, VideoQuality};
+use displayswarm_host::display::driver_setup::{self, DriverState};
 use displayswarm_host::ipc::*;
 use displayswarm_host::ui_model::{live_text, sparkline_path, transport_label, History};
 
@@ -298,11 +299,6 @@ fn apply_state(ui: &MainWindow, st: &StateInfo, full: bool) {
         let (reasons, notice) = split_role_reasons(reasons);
         let platform = ui.global::<Platform>();
         platform.set_role_notice(notice.into());
-        platform.set_role_notice_copy(if cfg!(windows) && platform.get_role_notice().contains("winget install") {
-            WINGET_VDD_COMMAND.into()
-        } else {
-            SharedString::new()
-        });
         ui.set_role_available(ModelRc::new(VecModel::from(available)));
         ui.set_role_reasons(ModelRc::new(VecModel::from(reasons)));
     }
@@ -442,9 +438,6 @@ fn qr_image(payload: &str) -> Result<slint::Image, String> {
     Ok(slint::Image::from_rgb8(buf))
 }
 
-/// The command that installs the Windows virtual display driver.
-const WINGET_VDD_COMMAND: &str = "winget install --id=VirtualDrivers.Virtual-Display-Driver -e";
-
 /// Role cards have room for a few words. A long reason becomes a short label
 /// on the card and appears once, in full, as a notice under the cards.
 fn split_role_reasons(reasons: Vec<SharedString>) -> (Vec<SharedString>, String) {
@@ -467,6 +460,42 @@ fn split_role_reasons(reasons: Vec<SharedString>) -> (Vec<SharedString>, String)
         })
         .collect();
     (short, notice.join("\n"))
+}
+
+/// What the window says about the display driver.
+fn driver_need(state: DriverState) -> DriverNeed {
+    match state {
+        DriverState::Ready => DriverNeed::None,
+        DriverState::Missing => DriverNeed::Install,
+        DriverState::Outdated => DriverNeed::Update,
+        DriverState::Broken => DriverNeed::Repair,
+    }
+}
+
+/// [`driver_need`] of the driver as it is now; nothing where this copy of
+/// DisplaySwarm has no driver to install.
+fn driver_need_now() -> DriverNeed {
+    if driver_setup::can_install() {
+        driver_need(driver_setup::state())
+    } else {
+        DriverNeed::None
+    }
+}
+
+/// Looks for the display driver, off the UI thread, and offers to install it.
+/// After "Not now" only the notice on the Devices page is left.
+fn check_driver(ui: &MainWindow) {
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let need = driver_need_now();
+        let ask = need != DriverNeed::None && !driver_setup::declined();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_driver_need(need);
+                ui.set_driver_ask(ask);
+            }
+        });
+    });
 }
 
 /// Platform-specific wording in the window.
@@ -930,6 +959,42 @@ fn wire_callbacks(ui: &MainWindow) {
             })
         }
     });
+    ui.on_install_driver({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_driver_busy(true);
+                ui.set_driver_status("Waiting for Windows' administrator prompt\u{2026}".into());
+            }
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let result = driver_setup::install();
+                let state = driver_setup::state();
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(ui) = weak.upgrade() else { return };
+                    ui.set_driver_busy(false);
+                    ui.set_driver_need(driver_need(state));
+                    match result {
+                        Ok(done) => {
+                            ui.set_driver_ask(false);
+                            ui.set_banner(done.into());
+                        }
+                        Err(why) => ui.set_driver_status(why.into()),
+                    }
+                });
+            });
+        }
+    });
+    ui.on_decline_driver({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_driver_ask(false);
+                ui.set_driver_status("".into());
+            }
+            driver_setup::set_declined();
+        }
+    });
     ui.on_setup_display({
         let ui_weak = ui.as_weak();
         move || {
@@ -940,8 +1005,10 @@ fn wire_callbacks(ui: &MainWindow) {
             }
             std::thread::spawn(move || {
                 let report = displayswarm_host::display::run_setup(None);
+                let need = driver_need_now();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = ui_weak.upgrade() {
+                        ui.set_driver_need(need);
                         ui.set_display_status_text(report.summary.into());
                     }
                 });
@@ -1005,6 +1072,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let ui = MainWindow::new()?;
     apply_platform_text(&ui);
+    check_driver(&ui);
     let model = Rc::new(VecModel::<DeviceRow>::default());
     STATE.with(|s| s.borrow_mut().model = Some(model.clone()));
     ui.set_devices(ModelRc::from(model));
@@ -1021,4 +1089,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     runtime.shutdown_timeout(Duration::from_secs(2));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+
+    struct Offscreen(Rc<MinimalSoftwareWindow>);
+
+    impl slint::platform::Platform for Offscreen {
+        fn create_window_adapter(&self) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// Draws the window with the display driver's dialog and notice into
+    /// `DISPLAYSWARM_SHOTS`/*.ppm, to be looked at.
+    #[test]
+    #[ignore]
+    fn draw_driver_dialog() {
+        let dir = std::path::PathBuf::from(std::env::var("DISPLAYSWARM_SHOTS").expect("DISPLAYSWARM_SHOTS"));
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Offscreen(window.clone()))).unwrap();
+        let ui = MainWindow::new().unwrap();
+        ui.set_daemon_connected(true);
+        ui.show().unwrap();
+        let shot = |name: &str, w: u32, h: u32| {
+            window.set_size(slint::PhysicalSize::new(w, h));
+            slint::platform::update_timers_and_animations();
+            window.request_redraw();
+            let mut px = vec![slint::Rgb8Pixel::default(); (w * h) as usize];
+            window.draw_if_needed(|r| {
+                r.render(&mut px, w as usize);
+            });
+            let mut out = format!("P6 {w} {h} 255\n").into_bytes();
+            out.extend(px.iter().flat_map(|p| [p.r, p.g, p.b]));
+            std::fs::write(dir.join(format!("{name}.ppm")), out).unwrap();
+        };
+        ui.set_driver_need(DriverNeed::Install);
+        ui.set_driver_ask(true);
+        shot("ask", 1100, 720);
+        ui.set_driver_status("The display driver was not installed: Windows' administrator prompt was declined.".into());
+        shot("declined-narrow", 560, 760);
+        ui.set_driver_ask(false);
+        shot("notice", 1100, 720);
+    }
 }

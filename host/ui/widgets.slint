@@ -96,6 +96,9 @@ export component Pressable inherits Rectangle {
     }
 }
 
+// What the display driver needs.
+export enum DriverNeed { none, install, update, repair }
+
 export enum ButtonKind { tonal, filled, text, danger }
 
 export component Btn inherits Pressable {

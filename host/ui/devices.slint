@@ -47,7 +47,6 @@ export global Platform {
     // The full explanation for every unavailable role, shown once under the role cards.
     in-out property <string> role-notice: "";
     // What the notice's button copies; empty hides the button.
-    in-out property <string> role-notice-copy: "";
     callback copy-text(string);
 }
 
@@ -211,8 +210,6 @@ export component DeviceDetail inherits VerticalLayout {
         if Platform.role-notice != "": Callout {
             text: Platform.role-notice;
             tint: Theme.accent;
-            action: Platform.role-notice-copy != "" ? "Copy install command" : "";
-            activated => { Platform.copy-text(Platform.role-notice-copy); }
         }
         if root.dev.show-target: SettingRow {
             title: "PC monitor";

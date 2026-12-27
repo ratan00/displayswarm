@@ -79,12 +79,39 @@ const INF: &str = include_str!("../../../packaging/windows/usb-driver/displayswa
 #[cfg(windows)]
 const SCRIPT: &str = include_str!("../../../packaging/windows/usb-driver/install.ps1");
 
+/// `path` for [`run_script_elevated`]. Double quotes: `-File` takes its arguments
+/// from the raw command line, where single quotes are ordinary characters. Paths
+/// contain no `"`.
+#[cfg(windows)]
+pub(crate) fn ps_quoted(path: &std::path::Path) -> String {
+    format!("\"{}\"", path.display())
+}
+
+/// The command that starts an elevated PowerShell with `args` and waits for it.
+#[cfg(windows)]
+fn elevation_command(args: &str) -> String {
+    // The three characters that mean something inside a double-quoted string.
+    let args = args.replace('`', "``").replace('$', "`$").replace('"', "`\"");
+    format!("$p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList \"{args}\"; exit $p.ExitCode")
+}
+
+/// Runs Windows PowerShell with `args` as administrator (one UAC prompt) and
+/// waits for it. A declined prompt is a failed status.
+#[cfg(windows)]
+pub(crate) fn run_script_elevated(args: &str) -> Result<std::process::ExitStatus, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &elevation_command(args)])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|e| format!("cannot start PowerShell: {e}"))
+}
+
 /// Extracts the package to a temporary directory and runs `install.ps1` in an
 /// elevated Windows PowerShell (one UAC prompt). Returns the script's log.
 #[cfg(windows)]
 fn run_elevated(uninstall: bool) -> Result<String, String> {
-    use std::process::Command;
-
     let dir = std::env::temp_dir().join(format!("displayswarm-usb-driver-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).map_err(|e| format!("{name}: {e}"));
@@ -92,25 +119,15 @@ fn run_elevated(uninstall: bool) -> Result<String, String> {
     write("install.ps1", SCRIPT)?;
     let log = dir.join("install.log");
 
-    // Double quotes: `-File` takes its arguments from the raw command line, where
-    // single quotes are ordinary characters. Temp paths contain no `"`.
-    let quote = |p: &std::path::Path| format!("\"{}\"", p.display());
     let inner = format!(
         "-NoProfile -ExecutionPolicy Bypass -File {} -Dir {} -LogFile {}{}",
-        quote(&dir.join("install.ps1")),
-        quote(&dir),
-        quote(&log),
+        ps_quoted(&dir.join("install.ps1")),
+        ps_quoted(&dir),
+        ps_quoted(&log),
         if uninstall { " -Uninstall" } else { "" }
     );
-    let outer = format!(
-        "$p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList \"{}\"; exit $p.ExitCode",
-        inner.replace('"', "`\"")
-    );
     println!("Asking for administrator rights to {} the USB driver...", if uninstall { "remove" } else { "install" });
-    let status = Command::new("powershell.exe")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &outer])
-        .status()
-        .map_err(|e| format!("cannot start PowerShell: {e}"))?;
+    let status = run_script_elevated(&inner)?;
     let text = std::fs::read_to_string(&log).unwrap_or_default();
     let _ = std::fs::remove_dir_all(&dir);
     if status.success() {
@@ -127,6 +144,13 @@ mod tests {
     #[test]
     fn unrelated_flags_are_ignored() {
         assert_eq!(handle_flag("--no-tray"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_path_reaches_the_elevated_script_unchanged() {
+        let cmd = elevation_command(&format!("-File {}", ps_quoted(std::path::Path::new(r"C:\a b\$x`y\install.ps1"))));
+        assert!(cmd.contains(r#"-ArgumentList "-File `"C:\a b\`$x``y\install.ps1`"";"#), "{cmd}");
     }
 
     #[cfg(windows)]

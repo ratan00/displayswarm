@@ -1,9 +1,9 @@
 import { ScrollView, TextEdit, Palette } from "std-widgets.slint";
 import { Theme, Icons } from "theme.slint";
-import { ActionTile, Bar, Body, Btn, ButtonKind, Callout, Divider, Dot, Field, Icon, Muted, Panel, Pressable, SectionTitle, Select, SettingRow, ToggleRow } from "widgets.slint";
+import { ActionTile, Bar, Body, Btn, ButtonKind, Callout, Divider, Dot, DriverNeed, Field, Icon, Muted, Panel, Pressable, SectionTitle, Select, SettingRow, ToggleRow } from "widgets.slint";
 import { DeviceDetail, DeviceListItem, DeviceRow, PairingPanel, Platform, Welcome } from "devices.slint";
 
-export { DeviceRow, Platform }
+export { DeviceRow, DriverNeed, Platform }
 
 export struct DiagRow {
     name: string,
@@ -196,6 +196,11 @@ export component MainWindow inherits Window {
     in-out property <string> log-text: "";
     in-out property <string> report-status: "";
     in-out property <string> display-status-text: "";
+    // Windows: the driver behind Extend; `driver-ask` shows the dialog.
+    in-out property <DriverNeed> driver-need: DriverNeed.none;
+    in-out property <bool> driver-ask: false;
+    in-out property <bool> driver-busy: false;
+    in-out property <string> driver-status: "";
 
     in-out property <int> tab: 0;
 
@@ -216,6 +221,8 @@ export component MainWindow inherits Window {
     callback refresh-logs();
     callback copy-report();
     callback setup-display();
+    callback install-driver();
+    callback decline-driver();
     callback refresh-wifi();
     callback start-pairing();
     callback start-qr-pairing();
@@ -331,7 +338,7 @@ export component MainWindow inherits Window {
             }
 
             // ---- Messages
-            if !root.daemon-connected || root.banner != "" || (root.tab != 0 && (root.pairing || root.pending-device-name != "")): VerticalLayout {
+            if !root.daemon-connected || root.banner != "" || (root.tab != 0 && (root.pairing || root.pending-device-name != "")) || (root.tab == 0 && root.driver-need != DriverNeed.none && !root.driver-ask): VerticalLayout {
                 padding-right: root.narrow ? 8px : 12px;
                 spacing: 8px;
                 if !root.daemon-connected || root.banner != "": Callout {
@@ -339,6 +346,11 @@ export component MainWindow inherits Window {
                     tint: root.daemon-connected ? Theme.accent : Theme.warn;
                     closable: root.daemon-connected;
                     closed => { root.banner = ""; }
+                }
+                if root.tab == 0 && root.driver-need != DriverNeed.none && !root.driver-ask: Callout {
+                    text: root.driver-need == DriverNeed.install ? "Extend needs the display driver, which is not installed." : root.driver-need == DriverNeed.update ? "The display driver needs an update." : "The display driver does not respond.";
+                    action: root.driver-need == DriverNeed.install ? "Install" : root.driver-need == DriverNeed.update ? "Update" : "Repair";
+                    activated => { root.driver-ask = true; }
                 }
                 if root.pending-device-name != "" && root.tab != 0: Callout {
                     text: root.pending-device-name + " connected. Choose what to use it for.";
@@ -561,6 +573,45 @@ export component MainWindow inherits Window {
                         Btn { text: "Refresh log"; clicked => { root.refresh-logs(); } }
                         Btn { text: "Copy debug report"; clicked => { root.copy-report(); } }
                         Muted { text: root.report-status; vertical-alignment: center; horizontal-stretch: 1; }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Display driver
+    if root.driver-ask: Rectangle {
+        background: #000000b0;
+        TouchArea { } // nothing behind it can be clicked
+        VerticalLayout {
+            alignment: center;
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: min(460px, root.width - 48px);
+                    border-radius: Theme.radius;
+                    background: Theme.panel;
+                    VerticalLayout {
+                        padding: 24px;
+                        spacing: 14px;
+                        SectionTitle {
+                            text: root.driver-need == DriverNeed.update ? "Update the display driver?" : root.driver-need == DriverNeed.repair ? "Repair the display driver?" : "Install the display driver?";
+                            font-size: 18px;
+                        }
+                        Body { text: "DisplaySwarm needs its display driver to use a phone or tablet as an extra screen (Extend). Mirroring works without it."; }
+                        Muted { text: "Windows asks for administrator permission once. The installer signs the driver with a certificate made on this PC for this purpose only, and makes Windows trust it. Screens may flicker for a moment."; }
+                        if root.driver-status != "": Body { text: root.driver-status; }
+                        HorizontalLayout {
+                            alignment: end;
+                            spacing: 8px;
+                            Btn { text: "Not now"; kind: ButtonKind.text; enabled: !root.driver-busy; clicked => { root.decline-driver(); } }
+                            Btn {
+                                text: root.driver-busy ? "Installing\u{2026}" : root.driver-need == DriverNeed.update ? "Update" : root.driver-need == DriverNeed.repair ? "Repair" : "Install";
+                                kind: ButtonKind.filled;
+                                enabled: !root.driver-busy;
+                                clicked => { root.install-driver(); }
+                            }
+                        }
                     }
                 }
             }

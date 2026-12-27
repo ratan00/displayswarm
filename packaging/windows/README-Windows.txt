@@ -29,9 +29,13 @@ x264. A recent GPU driver gives the lowest latency.
 Extend mode (optional)
 ----------------------
 Mirroring works out of the box. To use the phone as an extra monitor ("Extend"),
-install the Virtual Display Driver once, from a terminal:
+DisplaySwarm needs its display driver. It offers to install it at the first start
+(or: Diagnostics > Set up virtual display); Windows asks for administrator
+permission once. Keep the "driver" folder next to the .exe files. The installer
+signs the driver with a certificate made on your PC, whose key it then destroys,
+and makes Windows trust that certificate. To remove both again:
 
-    winget install --id=VirtualDrivers.Virtual-Display-Driver -e
+    displayswarm-hostd.exe --uninstall-display-driver
 
 Licence
 -------

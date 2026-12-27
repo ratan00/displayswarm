@@ -87,7 +87,7 @@ Unzip `DisplaySwarm-*-windows-x64.zip` anywhere, keep the DLLs next to the `.exe
 
 - **Encoder:** the first one that opens wins: NVENC, then Intel Quick Sync, AMD AMF, Media Foundation, and software libx264 as the last resort. A current GPU driver gives the lowest latency.
 - **Firewall:** on Wi-Fi, Windows asks to allow `displayswarm-hostd.exe` the first time it listens. Allow it on private networks. USB needs no rule.
-- **Extend mode (optional):** the phone as an extra monitor needs the Virtual Display Driver, installed once: `winget install --id=VirtualDrivers.Virtual-Display-Driver -e`. Mirror works without it.
+- **Extend mode (optional):** the phone as an extra monitor needs DisplaySwarm's display driver. The app offers to install it (one administrator prompt, no Windows test mode); `displayswarm-hostd --uninstall-display-driver` removes it. Mirror works without it.
 - **Licence:** the zip bundles the GPL build of FFmpeg, so its licence text is included.
 
 Build from source (PowerShell; needs MSVC build tools, LLVM for bindgen, and the BtbN `win64-gpl-shared` FFmpeg build n8.1 unpacked somewhere):

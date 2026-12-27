@@ -97,8 +97,8 @@ pub const NOT_INSTALLED_PREFIX: &str = "Not installed: ";
 
 /// What the user is told when no virtual-display driver is installed at all.
 pub const NO_DRIVER_REASON: &str = "Extending the desktop onto the phone on Windows needs a virtual display driver. \
-     Install the free Virtual Display Driver (winget install --id=VirtualDrivers.Virtual-Display-Driver -e, \
-     or https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) and reconnect; Mirror works without it.";
+     Install DisplaySwarm's own in the app on this PC (Diagnostics, Set up virtual display) and reconnect; \
+     Mirror works without it.";
 
 /// The control contract between the host and DisplaySwarm's own IddCx driver
 /// ("DisplaySwarm Virtual Display"): the same numbers, sizes and field order as
@@ -303,7 +303,7 @@ mod tests {
         let not_here = Availability::No(format!("{NOT_INSTALLED_PREFIX}x"));
         let why = select(&[(ProviderKind::OwnIdd, not_here.clone()), (ProviderKind::Vdd, not_here.clone())]).unwrap_err();
         assert_eq!(why, NO_DRIVER_REASON);
-        assert!(why.contains("winget") && why.contains("Mirror"));
+        assert!(why.contains("Set up virtual display") && why.contains("Mirror"));
         let old = Availability::No("Virtual Display Driver 22.1 is older than supported.".into());
         let why = select(&[(ProviderKind::OwnIdd, not_here), (ProviderKind::Vdd, old)]).unwrap_err();
         assert!(why.contains("older"), "{why}");

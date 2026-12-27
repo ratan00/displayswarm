@@ -164,6 +164,7 @@
 //! injectors, and the compositor has to allow the extra outputs - the display
 //! provisioning itself is already the easy part.
 
+pub mod driver_setup;
 #[cfg(target_os = "linux")]
 pub mod privilege;
 #[cfg(target_os = "linux")]
@@ -740,8 +741,21 @@ pub fn run_setup(client_id: Option<&str>) -> DisplaySetupReport {
     }
 }
 
+/// Windows: installs DisplaySwarm's display driver unless it is there already.
+#[cfg(windows)]
+pub fn run_setup(_client_id: Option<&str>) -> DisplaySetupReport {
+    if driver_setup::state() == driver_setup::DriverState::Ready {
+        return DisplaySetupReport { ok: true, summary: "The display driver is installed and working.".into(), manual_fallback: None };
+    }
+    let (ok, summary) = match driver_setup::install() {
+        Ok(s) => (true, s),
+        Err(s) => (false, s),
+    };
+    DisplaySetupReport { ok, summary, manual_fallback: None }
+}
+
 /// Off Linux there is no vkms to provision.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 pub fn run_setup(_client_id: Option<&str>) -> DisplaySetupReport {
     DisplaySetupReport {
         ok: false,

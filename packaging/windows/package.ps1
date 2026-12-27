@@ -13,7 +13,9 @@ without re-checking that libx264 (the software encoder fallback) is still availa
 #>
 param(
     [string]$Version,
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    # Leaves the display driver out: the app then cannot offer to install it.
+    [switch]$NoDriver
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
@@ -29,6 +31,16 @@ if (-not $SkipBuild) {
         cargo build --release --locked
         if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
     } finally { Pop-Location }
+}
+# The display driver behind Extend: built here when the driver kit is around (WDK_DIR),
+# else as driver/idd/build.ps1 left it.
+$driver = "$root\driver\idd\out"
+$driverFiles = 'displayswarm-idd.dll', 'displayswarm-idd.inf', 'displayswarm-idd-ctl.exe', 'install.ps1'
+if (-not $NoDriver) {
+    if ($env:WDK_DIR -and -not $SkipBuild) { & "$root\driver\idd\build.ps1" }
+    $driverFiles | Where-Object { -not (Test-Path "$driver\$_") } | ForEach-Object {
+        throw "driver\idd\out\$_ is missing: set WDK_DIR (see driver\idd\build.ps1), or pass -NoDriver"
+    }
 }
 $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "$root\host\target" }
 $rel = Join-Path $target 'release'
@@ -68,6 +80,10 @@ New-Item -ItemType Directory -Path $dir | Out-Null
 try {
     Copy-Item "$rel\displayswarm.exe", "$rel\displayswarm-hostd.exe" $dir
     $need.Values | ForEach-Object { Copy-Item $_ $dir }
+    if (-not $NoDriver) {
+        New-Item -ItemType Directory -Path "$dir\driver" | Out-Null
+        $driverFiles | ForEach-Object { Copy-Item "$driver\$_" "$dir\driver" }
+    }
     Copy-Item "$root\LICENSE" "$dir\LICENSE.txt"
     Copy-Item "$root\NOTICE" "$dir\NOTICE.txt"
     Copy-Item "$env:FFMPEG_DIR\LICENSE.txt" "$dir\FFmpeg-LICENSE.txt"
