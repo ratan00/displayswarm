@@ -86,6 +86,9 @@ pub const APPEAR_TIMEOUT: Duration = Duration::from_secs(15);
 /// After this long present but detached, the monitor is attached by hand.
 pub const ATTACH_AFTER: Duration = Duration::from_millis(1500);
 const POLL: Duration = Duration::from_millis(100);
+/// A reload reports problem code 43 for a few seconds; one that still does
+/// after this long is a driver Windows stopped for good.
+const STOPPED_AFTER: Duration = Duration::from_secs(5);
 /// Spacing of attempts to restart a driver Windows stopped.
 const RESTART_RETRY: Duration = Duration::from_secs(60);
 
@@ -685,10 +688,24 @@ impl<S: VddSystem> VddProvider<S> {
             PipeResult::Failed(e) => return Err(io_err("send a command to the Virtual Display Driver", e)),
         }
         // A reload can restart the driver host; give it the cooldown to come back.
-        let deadline = sys.now() + RELOAD_COOLDOWN + APPEAR_TIMEOUT;
+        let sent = sys.now();
+        let mut deadline = sent + RELOAD_COOLDOWN + APPEAR_TIMEOUT;
+        let mut restart_tried = false;
         loop {
             match sys.driver() {
                 Some(d) if d.running => return Ok(()),
+                // Windows stopped it: one device restart brings it back, with
+                // the settings just written.
+                Some(d) if d.problem == 43 && !restart_tried && sys.now() >= sent + STOPPED_AFTER => {
+                    restart_tried = true;
+                    match sys.restart_device(&d.instance_id) {
+                        Ok(()) => {
+                            log::info!("Restarted the Virtual Display Driver device Windows had stopped");
+                            deadline = sys.now() + APPEAR_TIMEOUT;
+                        }
+                        Err(e) => log::info!("Could not restart the Virtual Display Driver device: {e}"),
+                    }
+                }
                 Some(d) if sys.now() >= deadline => {
                     return Err(io_err(
                         "reload the Virtual Display Driver",
@@ -777,6 +794,9 @@ impl<S: VddSystem> VddProvider<S> {
                 }
             }
         }
+        // The phone's other orientation comes along, so turning it needs no
+        // reload: Windows stops the driver after a handful of them.
+        settings = add_mode(&settings, Mode { width: mode.height, height: mode.width, ..mode });
         let count = st.slots.count();
         let mut result = Ok(());
         if needs_reload {
@@ -789,7 +809,7 @@ impl<S: VddSystem> VddProvider<S> {
             }
         }
         let reloaded_after = sys.now().saturating_duration_since(started);
-        let result = result.and_then(|()| self.wait_for(&before, connector, mode, needs_reload, cancel));
+        let result = result.and_then(|()| self.wait_for(needs_reload.then_some(&before), connector, mode, needs_reload, cancel));
         match result {
             Ok(target) => {
                 log::debug!(
@@ -849,18 +869,22 @@ impl<S: VddSystem> VddProvider<S> {
     }
 
     /// Waits for the monitor at `connector` to be on the desktop at `mode`,
-    /// attaching it and setting its mode when Windows did not.
+    /// attaching it and setting its mode when Windows did not. With `before`
+    /// (the targets before a reload) a new monitor is told apart from the ones
+    /// that were there; without it, it is found by position.
     fn wait_for(
         &self,
-        before: &[DisplayTarget],
+        before: Option<&Vec<DisplayTarget>>,
         connector: u32,
         mode: Mode,
         reloaded: bool,
         cancel: &AtomicBool,
     ) -> Result<DisplayTarget, DisplayError> {
         let sys = &self.inner.sys;
-        let start = sys.now();
+        let mut before = before;
+        let mut start = sys.now();
         let mut attach_tried = false;
+        let mut restarted = false;
         // A reused monitor is detached on purpose and Windows will not extend
         // onto it by itself: attach it at once.
         let attach_after = if reloaded { ATTACH_AFTER } else { Duration::ZERO };
@@ -868,9 +892,10 @@ impl<S: VddSystem> VddProvider<S> {
             if cancelled(cancel) {
                 return Err(cancelled_err());
             }
+            let attach_after = if restarted { ATTACH_AFTER } else { attach_after };
             let after = sys.targets();
             // A reused slot is not new: find it by position.
-            let added = if reloaded { find_added(before, &after, connector) } else { None };
+            let added = before.and_then(|b| find_added(b, &after, connector));
             let found = added.or_else(|| vdd_targets(&after).get(connector as usize).map(|t| (*t).clone()));
             if let Some(t) = found {
                 if let Some(place) = t.place() {
@@ -898,14 +923,30 @@ impl<S: VddSystem> VddProvider<S> {
                     }
                 }
             }
-            if sys.now().saturating_duration_since(start) >= APPEAR_TIMEOUT {
+            let waited = sys.now().saturating_duration_since(start);
+            // Windows stopped the driver during the reload: no use waiting on.
+            let stopped = reloaded
+                && !restarted
+                && waited >= STOPPED_AFTER
+                && sys.driver().is_some_and(|d| !d.running && d.problem == 43);
+            if waited >= APPEAR_TIMEOUT || stopped {
+                if restarted {
+                    return Err(io_err("add a virtual monitor", "the monitor did not appear after restarting the driver"));
+                }
                 // Last resort, once: re-add the device so it re-reads its
                 // settings. Needs administrator rights; harmless when it fails.
                 if let Some(d) = sys.driver() {
                     match sys.restart_device(&d.instance_id) {
                         Ok(()) => {
                             log::info!("Restarted the Virtual Display Driver device to load its settings");
-                            return self.wait_for_after_restart(before, connector, mode);
+                            // Every monitor is created anew, often under its old
+                            // id and off the desktop: find it by position, and
+                            // attach it like any other.
+                            restarted = true;
+                            before = None;
+                            attach_tried = false;
+                            start = sys.now();
+                            continue;
                         }
                         Err(e) => log::info!("Could not restart the Virtual Display Driver device: {e}"),
                     }
@@ -916,33 +957,9 @@ impl<S: VddSystem> VddProvider<S> {
                         "no new Virtual Display Driver monitor appeared within {} s. Restarting the driver in Device \
                          Manager (or running DisplaySwarm once as administrator) usually fixes this; if the monitor exists \
                          but is off, choose Extend with Win+P.",
-                        APPEAR_TIMEOUT.as_secs()
+                        waited.as_secs()
                     ),
                 ));
-            }
-            sys.sleep(POLL);
-        }
-    }
-
-    fn wait_for_after_restart(
-        &self,
-        before: &[DisplayTarget],
-        connector: u32,
-        mode: Mode,
-    ) -> Result<DisplayTarget, DisplayError> {
-        let sys = &self.inner.sys;
-        let start = sys.now();
-        loop {
-            let after = sys.targets();
-            if let Some(t) = find_added(before, &after, connector).filter(|t| t.place().is_some()) {
-                let place = t.place().expect("filtered");
-                if place.region.width != mode.width || place.region.height != mode.height {
-                    let _ = sys.set_mode(&place.gdi_name, mode, None);
-                }
-                return Ok(relocate(&sys.targets(), t.target_id, connector).unwrap_or(t));
-            }
-            if sys.now().saturating_duration_since(start) >= APPEAR_TIMEOUT {
-                return Err(io_err("add a virtual monitor", "the monitor did not appear after restarting the driver"));
             }
             sys.sleep(POLL);
         }
@@ -1122,6 +1139,8 @@ pub mod fake {
         pub modes: HashMap<u32, Mode>,
         /// A reload leaves the driver without monitors (it "crashed").
         pub reload_breaks: bool,
+        /// Windows stops the driver (problem code 43) on the next reload.
+        pub reload_stops: bool,
         pub restarts: u32,
         /// `restart_device` fails (no administrator rights).
         pub restart_fails: bool,
@@ -1161,6 +1180,7 @@ pub mod fake {
                     set_modes: Vec::new(),
                     modes: HashMap::new(),
                     reload_breaks: false,
+                    reload_stops: false,
                     restarts: 0,
                     restart_fails: false,
                     elapsed: Duration::ZERO,
@@ -1261,7 +1281,15 @@ pub mod fake {
                 // The driver rewrites <count> itself, then reloads.
                 let xml = set_count(&s.files[&path], n);
                 s.files.insert(path, xml.clone());
-                if s.reload_breaks {
+                if s.reload_stops {
+                    s.reload_stops = false;
+                    if let Some(d) = s.driver.as_mut() {
+                        d.running = false;
+                        d.problem = 43;
+                    }
+                    s.vdd_ids.clear();
+                    s.vdd_count = 0;
+                } else if s.reload_breaks {
                     s.vdd_ids.clear();
                     s.vdd_count = 0;
                 } else {
@@ -1522,18 +1550,18 @@ mod tests {
     }
 
     #[test]
-    fn a_rotating_phone_reloads_once_per_orientation() {
+    fn a_rotating_phone_reloads_only_once() {
         let portrait = Mode { width: 720, height: 1600, refresh_mhz: 60_000 };
         let landscape = Mode { width: 1600, height: 720, refresh_mhz: 60_000 };
         let p = provider(FakeVdd::new(XML));
         drop(p.add(portrait).unwrap());
         drop(p.add(landscape).unwrap());
-        assert_eq!(sys(&p).lock().commands.len(), 2);
+        assert_eq!(sys(&p).lock().commands.len(), 1, "the first reload brought both orientations");
         for _ in 0..3 {
             drop(p.add(portrait).unwrap());
             drop(p.add(landscape).unwrap());
         }
-        assert_eq!(sys(&p).lock().commands.len(), 2, "both orientations stay loaded");
+        assert_eq!(sys(&p).lock().commands.len(), 1, "both orientations stay loaded");
         assert_eq!(sys(&p).settings(), XML);
     }
 
@@ -1656,6 +1684,29 @@ mod tests {
         let m = p.add(PHONE).unwrap();
         assert_eq!(sys(&p).lock().restarts, 1);
         assert!(m.locate().is_some());
+    }
+
+    #[test]
+    fn a_monitor_that_comes_back_detached_after_a_restart_is_attached() {
+        // Windows stops the driver on the reload; restarted, it brings the
+        // monitors back off the desktop.
+        for already_there in [false, true] {
+            let p = provider(FakeVdd::new(XML));
+            if already_there {
+                drop(p.add(PHONE).unwrap());
+            }
+            {
+                let mut s = sys(&p).lock();
+                s.reload_stops = true;
+                s.arrive_detached = true;
+            }
+            let t0 = sys(&p).lock().elapsed;
+            let m = p.add(TABLET).unwrap();
+            assert_eq!(sys(&p).lock().restarts, 1);
+            assert!(sys(&p).lock().elapsed - t0 < APPEAR_TIMEOUT, "a stopped driver is not waited out");
+            let place = m.locate().expect("on the desktop");
+            assert_eq!((place.region.width, place.region.height), (2000, 1200));
+        }
     }
 
     #[test]
