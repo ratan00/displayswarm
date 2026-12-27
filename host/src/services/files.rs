@@ -143,7 +143,8 @@ pub fn parse_user_dirs(text: &str, home: &Path) -> Option<PathBuf> {
         Some(rest) => home.join(rest.trim_start_matches('/')),
         None => PathBuf::from(value),
     };
-    path.is_absolute().then_some(path)
+    // Not `is_absolute`: on Windows, where only the test reads such paths, it wants a drive.
+    path.has_root().then_some(path)
 }
 
 /// Where files from phones are saved.

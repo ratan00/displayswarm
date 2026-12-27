@@ -91,6 +91,9 @@ jobs:
 
   windows:
     runs-on: windows-latest   # MSVC is preinstalled
+    env:
+      # CMake 4 refuses the libopus that audiopus_sys bundles without this.
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
     defaults:
       run: { shell: pwsh }
     steps:
