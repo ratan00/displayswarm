@@ -118,8 +118,8 @@ class SoundShareTest {
 
     /** A recorded probe must not subscribe whoever sends it again, nor bring back a listener that left. */
     @Test fun replayedProbesAreIgnored() {
-        var now = 0L
-        val (s, port) = sender(nowMs = { now })
+        val now = java.util.concurrent.atomic.AtomicLong()
+        val (s, port) = sender(nowMs = now::get)
         val crypto = AudioUdpClient.Crypto(key)
         val probe = crypto.seal(AudioUdpClient.DIR_PHONE, 5, SoundPackets.withId(AudioUdpClient.KIND_PROBE, 77))
         fun DatagramSocket.askAndListen(d: ByteArray): Boolean {
@@ -131,13 +131,13 @@ class SoundShareTest {
             DatagramSocket(0, loopback).use { thief ->
                 assertTrue(real.askAndListen(probe))
                 assertFalse(thief.askAndListen(probe))
-                now = SoundSender.LISTENER_TIMEOUT_MS + 1
+                now.set(SoundSender.LISTENER_TIMEOUT_MS + 1)
                 assertFalse("expired", s.hasListeners())
                 assertFalse(thief.askAndListen(probe))
                 assertFalse(s.hasListeners())
                 val next = crypto.seal(AudioUdpClient.DIR_PHONE, 6, SoundPackets.withId(AudioUdpClient.KIND_PROBE, 77))
                 assertTrue("the real one may come back", real.askAndListen(next))
-                assertTrue(s.hasListeners())
+                until("listening again") { s.hasListeners() }
             }
         }
     }
