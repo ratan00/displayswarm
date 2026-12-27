@@ -185,9 +185,33 @@ impl Drop for Inner {
     }
 }
 
+/// Encoders that take a new bitrate on the open context. FFmpeg's QSV wrapper
+/// notices the changed rate fields on the next frame and resets its session in
+/// a few milliseconds, where a full reinit costs seconds (a new MFX session):
+/// long enough for the phone to read the stall as congestion and ask for yet
+/// another bitrate, so the stream never recovers.
+fn has_live_bitrate(codec: &str) -> bool {
+    codec == "h264_qsv"
+}
+
 impl Inner {
     fn open(cfg: &Config) -> Result<Self, BoxError> {
         Self::open_with(cfg, None)
+    }
+
+    /// The same rate fields as [`Inner::open_with`]'s bitrate branch, on the
+    /// open context. Only for [`has_live_bitrate`] encoders.
+    fn set_live_bitrate(&mut self, cfg: &Config, kbps: u32) {
+        let fps = cfg.fps.max(1) as i64;
+        let bitrate = kbps as i64 * 1000;
+        // Safety: `ctx` is the live, opened context we own.
+        unsafe {
+            let c = &mut *self.ctx;
+            c.bit_rate = bitrate;
+            c.rc_max_rate = bitrate;
+            c.rc_min_rate = bitrate;
+            c.rc_buffer_size = ((bitrate * VBV_FRAMES as i64) / fps).max(1) as i32;
+        }
     }
 
     /// `hw`: take Direct3D 11 frames from the zero-copy importer (QSV on Windows).
@@ -590,6 +614,17 @@ impl FfmpegEncoder {
         if let Some(kbps) = self.pending_bitrate.take() {
             let mut cfg = self.cfg.clone();
             cfg.bitrate_kbps = kbps;
+            if has_live_bitrate(cfg.codec) {
+                // No new context: `inner_gen` stays, so the zero-copy importer is kept too.
+                self.inner.set_live_bitrate(&cfg, kbps);
+                #[cfg(target_os = "windows")]
+                if let Some(z) = self.wzc.as_mut() {
+                    z.inner.set_live_bitrate(&cfg, kbps);
+                }
+                log::info!("{}: bitrate {} -> {} kbps (live)", cfg.codec, self.cfg.bitrate_kbps, kbps);
+                self.cfg = cfg;
+                return;
+            }
             match Inner::open(&cfg) {
                 Ok(inner) => {
                     log::info!("{}: bitrate {} -> {} kbps (reinitialised at IDR)", cfg.codec, self.cfg.bitrate_kbps, kbps);
