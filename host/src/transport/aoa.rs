@@ -217,13 +217,32 @@ enum WinControl {
     UsbDk(super::usbdk::Redirected),
 }
 
-/// Phones (by nusb instance id) UsbDk was tried on while they stay plugged
-/// in: taking a phone from its drivers interrupts MTP, so a phone that does
-/// not switch is not grabbed again on every poll. Forgotten when unplugged.
+/// UsbDk attempts per phone (by nusb instance id) while it stays plugged in:
+/// how many, and when the last one was. Taking a phone from its drivers
+/// interrupts MTP, so one that does not switch is not grabbed on every poll,
+/// but the first try can fail on a phone that was only just plugged in (or
+/// while its drivers let go). Forgotten when unplugged.
 #[cfg(target_os = "windows")]
-fn usbdk_tried() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
-    static TRIED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+type UsbDkTries = std::collections::HashMap<String, (u32, std::time::Instant)>;
+
+#[cfg(target_os = "windows")]
+fn usbdk_tried() -> std::sync::MutexGuard<'static, UsbDkTries> {
+    static TRIED: std::sync::OnceLock<std::sync::Mutex<UsbDkTries>> = std::sync::OnceLock::new();
     TRIED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether `instance` may be tried now: three times per plug-in, 5 s apart.
+/// Counts the attempt when so.
+#[cfg(target_os = "windows")]
+fn usbdk_may_try(tried: &mut UsbDkTries, instance: &str, now: std::time::Instant) -> bool {
+    const TRIES: u32 = 3;
+    const SPACING: std::time::Duration = std::time::Duration::from_secs(5);
+    let last = tried.get(instance).copied();
+    if last.is_some_and(|(n, at)| n >= TRIES || now.saturating_duration_since(at) < SPACING) {
+        return false;
+    }
+    tried.insert(instance.to_string(), (last.map_or(0, |(n, _)| n) + 1, now));
+    true
 }
 
 /// An interface as the control-port chooser sees it:
@@ -318,7 +337,7 @@ impl ControlPort {
             Err(e) => errors.push(format!("ADB interface: {e}")),
         }
         let instance = info.instance_id().to_string_lossy().into_owned();
-        if looks_like_android(&ifaces) && super::usbdk::available() && usbdk_tried().insert(instance.clone()) {
+        if looks_like_android(&ifaces) && super::usbdk::available() && usbdk_may_try(&mut usbdk_tried(), &instance, std::time::Instant::now()) {
             let (vid, pid) = (info.vendor_id(), info.product_id());
             match tokio::task::spawn_blocking(move || super::usbdk::redirect(vid, pid, &instance)).await {
                 Ok(Ok(r)) => {
@@ -472,7 +491,7 @@ async fn probe_and_switch_devices(devices: &[DeviceInfo], config: &AoaConfig) ->
     {
         let present: std::collections::HashSet<String> =
             devices.iter().map(|d| d.instance_id().to_string_lossy().into_owned()).collect();
-        usbdk_tried().retain(|k| present.contains(k));
+        usbdk_tried().retain(|k, _| present.contains(k));
     }
     for info in devices {
         // Hubs never speak AOA and opening them only produces permission noise.
@@ -1312,6 +1331,20 @@ async fn open_accessory_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_phone_is_taken_through_usbdk_a_few_spaced_times() {
+        let mut tried = UsbDkTries::new();
+        let t = |s| std::time::Duration::from_secs(s);
+        let start = std::time::Instant::now();
+        assert!(usbdk_may_try(&mut tried, "a", start));
+        assert!(!usbdk_may_try(&mut tried, "a", start + t(2)), "not on the next poll");
+        assert!(usbdk_may_try(&mut tried, "b", start + t(2)), "phones are counted apart");
+        assert!(usbdk_may_try(&mut tried, "a", start + t(5)));
+        assert!(usbdk_may_try(&mut tried, "a", start + t(10)));
+        assert!(!usbdk_may_try(&mut tried, "a", start + t(1000)), "three times per plug-in");
+    }
     use std::sync::atomic::AtomicUsize;
     use std::task::{Wake, Waker};
 

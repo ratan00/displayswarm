@@ -310,6 +310,11 @@ impl VddSystem for WinVdd {
 
     fn restart_device(&self, instance_id: &str) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
+        // Without administrator rights pnputil prints "Access is denied" (in
+        // the user's language) and still exits with 0.
+        if !is_elevated() {
+            return Err("administrator rights are needed".into());
+        }
         let out = std::process::Command::new("pnputil")
             .args(["/restart-device", instance_id])
             .creation_flags(CREATE_NO_WINDOW)
@@ -440,5 +445,26 @@ fn decode_reply(bytes: &[u8]) -> String {
         from_wide(&units)
     } else {
         String::from_utf8_lossy(bytes).trim_end_matches('\0').to_string()
+    }
+}
+
+/// Whether this process runs with administrator rights.
+fn is_elevated() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut token = HANDLE::default();
+    // SAFETY: plain queries on this process's own token, into a buffer of the
+    // size passed; the token is closed before returning.
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut info = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let size = std::mem::size_of::<TOKEN_ELEVATION>() as u32;
+        let ok = GetTokenInformation(token, TokenElevation, Some(&mut info as *mut _ as *mut _), size, &mut len).is_ok();
+        let _ = CloseHandle(token);
+        ok && info.TokenIsElevated != 0
     }
 }
