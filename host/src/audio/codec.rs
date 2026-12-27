@@ -117,6 +117,19 @@ impl OpusSender {
         Ok(Self { enc, channels, seq: 0, buf: vec![0; MAX_PACKET] })
     }
 
+    /// Numbers the packets from `seq` on. A stream that replaces an earlier one
+    /// of the same session has to carry on where that ended: the phone takes
+    /// lower numbers for late packets and drops them.
+    pub fn continuing_at(mut self, seq: u32) -> Self {
+        self.seq = seq;
+        self
+    }
+
+    /// The number of the next packet.
+    pub fn next_seq(&self) -> u32 {
+        self.seq
+    }
+
     /// Starts the next frame from a clean encoder, as after a stream gap (the
     /// sequence numbers carry on, so the phone sees no loss to conceal).
     pub fn reset(&mut self) {
@@ -299,6 +312,18 @@ mod tests {
         assert_eq!(g.admit(&quiet), (false, false));
         assert_eq!(g.admit(&loud), (true, true), "sound reopens it, from a clean encoder");
         assert_eq!(g.admit(&loud), (true, false));
+    }
+
+    #[test]
+    fn a_restarted_stream_is_heard_when_it_carries_on_the_numbering() {
+        let pcm = vec![0.1; FRAME_SAMPLES];
+        let mut rx = OpusReceiver::new();
+        let mut first = OpusSender::new(1).unwrap();
+        for _ in 0..50 {
+            assert!(!rx.decode(&first.encode(&pcm, 0).unwrap()).1.is_empty());
+        }
+        let mut second = OpusSender::new(1).unwrap().continuing_at(first.next_seq());
+        assert_eq!(rx.decode(&second.encode(&pcm, 0).unwrap()).1.len(), FRAME_SAMPLES);
     }
 
     #[test]

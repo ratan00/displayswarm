@@ -3,6 +3,7 @@ pub mod audio_udp;
 pub mod bitrate;
 pub mod firewall;
 pub mod mdns;
+pub mod pacing;
 pub mod pairing;
 pub mod spake2;
 pub mod tls;

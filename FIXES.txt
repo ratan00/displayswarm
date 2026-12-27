@@ -164,7 +164,183 @@ only when the writer closes the file.
 
 Status
 ------
-- Committed on windows-fixes, not pushed.
-- The latest driver and USB fixes still need a test with the phones.
+- Fixes 1 to 4 are committed on windows-fixes.
+- The work under "Uncommitted changes" below is in the working tree only.
 - The Android app needs a build before fix 4 can be tested.
-- DisplaySwarm-0.3.1-windows-x64.zip in the repo root has all the host fixes.
+- DisplaySwarm-0.3.1-windows-x64.zip in the repo root (built 14:39) has the host
+  fixes above but none of the uncommitted changes.
+
+
+=======================================
+OPEN ISSUES AND TEST LOG (2026-12-27)
+=======================================
+
+Written for picking this up elsewhere, without access to the PC. Times are
+local (UTC+5:30); the host log is in UTC.
+
+PC: Windows 11 22631, i5-8250U, Intel UHD 620 (driver 31.0.101.2111) + NVIDIA
+MX110, laptop screen 1920x1080@60. Virtual Display Driver (VDD by MTT) on the
+UHD 620, HardwareCursor=false (it was true until October).
+Battery about 7% and not charging: the PC dies the moment the charger comes
+loose (that caused the 16:29 shutdown). Firmware caps the CPU at 87%.
+Tablet: Samsung SM-P613, 2000x1200, USB accessory mode, role Extend, quality
+Max (QP 16, 90 fps target), h264_qsv low_power, zero-copy off.
+
+
+A. FIXED: the laptop's own screen lagged while the tablet was streaming
+-----------------------------------------------------------------------
+Fixed by DisplaySwarm's own display driver (driver/idd), which hands its
+frames to the app directly. Extend no longer uses the Virtual Display Driver
+plus screen capture when it is installed. Why the old combination made the
+whole desktop stutter was never found. Measured on this laptop:
+  - old driver, Extend: desktop 19-39 fps, stalls of 113-294 ms
+  - own driver, phone and then also the tablet connected: about 60 fps
+
+Installing it (administrator): build with driver/idd/build.ps1, then run
+driver/idd/out/install.ps1 (-Uninstall removes it). The normal installer does
+not include it yet. DISPLAYSWARM_OWN_DRIVER=0 goes back to the old driver.
+
+Fixed along with it:
+  - The picture froze 3-6 s at every bitrate change: the next Quick Sync
+    encoder is now opened in the background.
+  - Green, broken lower part of the picture at low bitrates: the encoder
+    buffer was too small for a whole keyframe.
+  - The bitrate stayed low for minutes: Quick Sync's own keyframes kept
+    postponing the switch.
+  - The picture came up to 70 s after connecting: Quick Sync is now opened on
+    the Intel GPU directly, and a missing NVENC is tried only once.
+  - Sound did not return after muting on the phone: packet numbers started
+    again at 0 and the phone dropped them as old.
+  - A second device changed the first one's resolution.
+
+Still open: with videos playing, the devices get 30-60 fps instead of 60,
+because the Intel GPU is busy.
+
+The notes from before the fix:
+
+Symptom: the whole desktop drops from 60 to about 20-45 fps, with stalls of
+100-200 ms, on both screens. It comes and goes with no change to the setup.
+CAUSE NOT FOUND.
+
+How it is measured: a loop timing DwmFlush() (the compositor's frame rate) for
+3-5 s. "fps" below is that number, not the tablet's stream.
+
+Results that hold up:
+  - Server stopped, same windows open: 60 fps, every time.
+  - Video playing in Edge, three states within two minutes (17:27):
+      streaming                             29 fps
+      no tablet screen                      60 fps
+      virtual screen attached, no server    58 fps (3 samples, 58.0-58.7)
+      streaming again                       45 and 41 fps
+    So it needs the server streaming; the attached virtual screen alone is not
+    enough. (Edge used little GPU here; that the video was playing at each step
+    was the user's word, not measured.)
+  - User paused the video on the tablet screen, tablet still streaming:
+    28-36 fps before, 56-60 fps after.
+  - Moving the video to the laptop screen did not cure it: 29-48 fps.
+  - Sound is NOT the cause. 24 samples over 3 minutes, audio_out switched on and
+    off in turn (17:35-17:38): while sound was playing, mean 51.8 fps with it on
+    and 50.5 with it off. It also lagged for over a minute (28-38 fps) with the
+    PC silent, in both settings.
+  - Neither CPU nor GPU is full while it lags: CPU 5-26%, all 3D engine work
+    about 20-45%. Something waits; nothing is overloaded.
+  - Refresh rate of the virtual screen (60, 90, 120 Hz): no difference, 22-24 fps.
+  - The encoder alone on moving noise, 2000x1200 at 60 fps, server stopped:
+    60 fps in both low-power and full mode.
+
+Results that do NOT settle anything:
+  - Step-by-step bench (17:31): capture session, taking frames, NV12 copy,
+    encode, region lookup and desktop duplication all gave 57-60 fps on the
+    virtual screen. But nobody checked that the video was playing, and "nothing"
+    itself gave 49 and 51 fps in two samples. REPEAT while it is lagging.
+  - Freezing the host for 1.2 s at a time (8 rounds): 29 fps running, 39 frozen.
+    The frozen host still holds its Windows capture session open.
+  - Black window over either or both screens: no reliable gain. It may not stop
+    a video playing underneath.
+  - A moving picture on the virtual screen with no server: 50 fps, and 47 with
+    capture + encode (one sample each).
+  - Build comparison: the current build gave 25-32 fps and the 14:39 build 60,
+    but the 14:39 run sent almost no video (152 kbps). Later the current build
+    also ran at 57-60. The fair rerun failed: the 14:39 build got no monitor.
+
+Wrong turns, so they are not repeated: the display-layout query (0.3 ms a
+call), CPU colour conversion (it runs on the GPU), the full-mode encoder, the
+display driver by itself, and sound.
+
+Is it a regression from recent commits? The user says the lag was not there
+before. Nothing measured points to a commit, but no older build has had a fair
+run, so this is OPEN.
+
+Ideas, untested:
+  1. In the last run it was smooth while Edge used no measurable GPU and mostly
+     lagged while Edge used 1-8%. That fits the compositor stalling when an app
+     redraws while the virtual screen is captured (hardware overlay switching,
+     or two screens out of step). Try turning off multiplane overlay, and Edge
+     with hardware acceleration off.
+  2. Steps the bench does not cover: sending over USB, frame pacing, the
+     topology watch, the control window, clipboard and battery services.
+  3. The virtual screen's picture is captured at up to 60 fps even when it looks
+     still, so every frame is converted and encoded. Skipping unchanged frames
+     would cut the load.
+  4. HardwareCursor=true in vdd_settings.xml.
+  5. DISPLAYSWARM_ZEROCOPY=1, DISPLAYSWARM_GPU_NV12=0, a lower max_fps. An
+     earlier 30 fps cap still gave dips to 19 fps.
+
+Next steps:
+  1. Run the step bench again while it lags, more rounds, confirming the video
+     plays throughout. Needs the server stopped and the virtual screen attached:
+       BENCH_MONITOR=\\.\DISPLAYn BENCH_ROUNDS=4
+       cargo test --lib desktop_smoothness_by_step -- --ignored --nocapture
+  2. Build b854b38 (before these fixes) and compare with the current build on
+     the same video, alternating several times. Alternate everything: single
+     3-5 s samples mislead, because the lag comes and goes.
+
+
+B. OPEN: stopping and starting the server costs a driver restart
+----------------------------------------------------------------
+Each stop/start reloaded the driver at the next connection although the right
+virtual monitor was still there. Windows allows about 5 (event 10111 counts
+them down), then stops the driver (10112, code 43), as happened at 17:20. It
+came back with `pnputil /restart-device "ROOT\DISPLAY\0000"` as administrator.
+Likely cause (from reading the code, not proven): release() puts the original
+settings file back on disk, and a new provider takes that file as what the
+driver has loaded, so the tablet's mode looks missing.
+Fix idea: keep what the driver really loaded across a server stop/start.
+
+
+C. OPEN: the screen flickers 2-3 times when the tablet connects
+---------------------------------------------------------------
+One driver reload, not several. From the 17:21 connection: 17:21:29 reload
+(Windows logs it as a driver crash), 17:21:36 the monitor joins the desktop and
+capture starts, 17:21:37 "The display layout changed" and capture starts again.
+The last step is probably the spare monitor (below) being taken off the desktop.
+Fix idea: do not rebuild the capture when the tablet's own monitor has not
+moved or changed size.
+
+
+D. OPEN: two devices at once
+----------------------------
+A phone joining reloaded the driver while the tablet was being captured. The
+tablet lost its picture, and at 15:31 the PC froze and needed a hard reset.
+Never reload or restart the driver while a device is being captured. The
+uncommitted spare-monitor change is meant to prevent this. NOT TRIED with two
+devices yet. A phone whose resolution is not in displayswarm-modes.txt is
+expected to be refused the first time.
+
+
+Uncommitted changes
+-------------------
+  - display/windows_vdd.rs: one spare virtual monitor, remembered resolutions
+    (displayswarm-modes.txt), and no reload while another device is using one.
+  - capture/windows.rs: waits 30 s for a monitor that left the desktop.
+  - transport/pacing.rs (new), bitrate.rs, server.rs: over USB, lowers the frame
+    rate while the tablet is behind. Tablet delay fell from about 180-240 ms to
+    about 55 ms.
+  - encoder/ffmpeg.rs: retries the low-power encoder up to 3 times before using
+    the full one, and logs why. Harmless, but does not fix issue A. NOT in the
+    running release build.
+  - capture/windows_bench.rs, windows_wgc.rs: the step bench (tests only).
+
+Tests: 402 passed, 1 failed, 9 ignored (cargo test --lib, 16:57), before the
+step bench was added. The failure, the_download_folder_comes_from_user_dirs, is
+a Linux path test that always fails on Windows.

@@ -3,10 +3,8 @@
 //!
 //! Providers, in the order they are tried (see [`select`]):
 //!
-//! 1. [`ProviderKind::OwnIdd`]: DisplaySwarm's own IddCx driver. **On hold**
-//!    : nothing ships it yet, so it always reports
-//!    "not installed". The control contract it will speak is fixed here
-//!    ([`idd_contract`]) so the host side is ready when the driver exists.
+//! 1. [`ProviderKind::OwnIdd`]: DisplaySwarm's own IddCx driver
+//!    (`driver/idd`, contract in [`idd_contract`]). See `windows_idd`.
 //! 2. [`ProviderKind::Vdd`]: the open-source Virtual Display Driver
 //!    (VirtualDrivers/Virtual-Display-Driver, MIT), installed by the user.
 //!    See [`super::windows_vdd`].
@@ -28,6 +26,9 @@ pub struct MonitorPlace {
     pub gdi_name: String,
     /// Rectangle in virtual-screen pixels.
     pub region: OutputRegion,
+    /// The monitor's id in DisplaySwarm's own driver, which hands out its frames
+    /// directly. `None`: the monitor has to be captured.
+    pub driver_frames: Option<u32>,
 }
 
 /// One monitor a provider added for a session. Dropping it gives the monitor
@@ -99,25 +100,9 @@ pub const NO_DRIVER_REASON: &str = "Extending the desktop onto the phone on Wind
      Install the free Virtual Display Driver (winget install --id=VirtualDrivers.Virtual-Display-Driver -e, \
      or https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) and reconnect; Mirror works without it.";
 
-/// Our own driver, while it is on hold: never available.
-pub struct OwnIddPlaceholder;
-
-impl VirtualMonitorProvider for OwnIddPlaceholder {
-    fn kind(&self) -> ProviderKind {
-        ProviderKind::OwnIdd
-    }
-    fn availability(&self) -> Availability {
-        Availability::No(format!("{NOT_INSTALLED_PREFIX}DisplaySwarm's own display driver is not built yet."))
-    }
-    fn add(&self, _mode: Mode) -> Result<Box<dyn VirtualMonitor>, DisplayError> {
-        Err(DisplayError::Unsupported { what: "adding a monitor through DisplaySwarm's own display driver".into() })
-    }
-}
-
 /// The control contract between the host and DisplaySwarm's own IddCx driver
-/// ("DisplaySwarm Virtual Display"). The driver is on hold; this pins the wire
-/// format both sides will share, so a future `displayswarm_idd.h` is written from
-/// it (the same numbers, sizes and field order) and not the other way round.
+/// ("DisplaySwarm Virtual Display"): the same numbers, sizes and field order as
+/// `driver/idd/displayswarm_idd.h`. Change both together.
 ///
 /// Transport: `DeviceIoControl` on the device interface
 /// [`INTERFACE_GUID`], which the driver registers with
@@ -129,7 +114,10 @@ pub mod idd_contract {
     /// DisplaySwarm driver (generated for this project).
     pub const INTERFACE_GUID: (u32, u16, u16, [u8; 8]) =
         (0x6c1b_3c8e, 0x5f1a, 0x4d0b, [0x9a, 0x57, 0x3e, 0x0d, 0x6a, 0x8f, 0x2b, 0x10]);
-    pub const PROTOCOL_VERSION: u32 = 1;
+    pub const PROTOCOL_VERSION: u32 = 2;
+    pub const MAX_MONITORS: u32 = 4;
+    /// Shared textures per monitor (`Global\\DisplaySwarmIdd-<generation>-<index>`).
+    pub const RING_LENGTH: u32 = 3;
 
     const FILE_DEVICE_VIDEO: u32 = 0x23;
     const METHOD_BUFFERED: u32 = 0;
@@ -143,11 +131,16 @@ pub mod idd_contract {
 
     /// In: [`AddMonitor`]. Out: [`MonitorReply`]. Plugs a monitor in (`IddCxMonitorCreate` + `IddCxMonitorArrival`).
     pub const IOCTL_ADD_MONITOR: u32 = ctl_code(FILE_DEVICE_VIDEO, 0x900, METHOD_BUFFERED, FILE_READ_DATA | FILE_WRITE_DATA);
-    /// In: [`RemoveMonitor`]. Out: nothing. `IddCxMonitorDeparture` for that monitor only.
+    /// In: [`MonitorRef`]. Out: nothing. `IddCxMonitorDeparture` for that monitor only.
     pub const IOCTL_REMOVE_MONITOR: u32 =
         ctl_code(FILE_DEVICE_VIDEO, 0x901, METHOD_BUFFERED, FILE_READ_DATA | FILE_WRITE_DATA);
     /// In: header only. Out: [`DriverInfo`].
     pub const IOCTL_GET_INFO: u32 = ctl_code(FILE_DEVICE_VIDEO, 0x902, METHOD_BUFFERED, FILE_READ_DATA);
+    /// In: [`SetRenderAdapter`]. Out: nothing.
+    pub const IOCTL_SET_RENDER_ADAPTER: u32 =
+        ctl_code(FILE_DEVICE_VIDEO, 0x904, METHOD_BUFFERED, FILE_READ_DATA | FILE_WRITE_DATA);
+    /// In: [`MonitorRef`]. Out: [`FrameInfo`].
+    pub const IOCTL_GET_FRAME: u32 = ctl_code(FILE_DEVICE_VIDEO, 0x905, METHOD_BUFFERED, FILE_READ_DATA);
 
     /// Plug in a monitor offering exactly this mode (plus a few safe fallbacks).
     #[repr(C)]
@@ -167,7 +160,7 @@ pub mod idd_contract {
 
     #[repr(C)]
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct RemoveMonitor {
+    pub struct MonitorRef {
         pub version: u32,
         pub size: u32,
         pub monitor_id: u32,
@@ -175,7 +168,7 @@ pub mod idd_contract {
     }
 
     #[repr(C)]
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
     pub struct MonitorReply {
         pub version: u32,
         pub size: u32,
@@ -183,10 +176,41 @@ pub mod idd_contract {
         /// The `ConnectorIndex` given to `IddCxMonitorCreate`; the host finds
         /// the monitor with it through `DisplayConfigGetDeviceInfo`.
         pub connector_index: u32,
+        /// With `target_id`: the monitor's target in `QueryDisplayConfig`.
+        pub adapter_luid_low: u32,
+        pub adapter_luid_high: i32,
+        pub target_id: u32,
+        pub reserved: u32,
     }
 
     #[repr(C)]
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct SetRenderAdapter {
+        pub version: u32,
+        pub size: u32,
+        pub luid_low: u32,
+        pub luid_high: i32,
+    }
+
+    /// The newest frame of a monitor.
+    #[repr(C)]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub struct FrameInfo {
+        pub version: u32,
+        pub size: u32,
+        /// Names the shared textures; 0 while there is no frame yet.
+        pub generation: u32,
+        pub index: u32,
+        pub sequence: u64,
+        pub width: u32,
+        pub height: u32,
+        /// The GPU the textures are on.
+        pub render_luid_low: u32,
+        pub render_luid_high: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
     pub struct DriverInfo {
         pub version: u32,
         pub size: u32,
@@ -195,6 +219,18 @@ pub mod idd_contract {
         pub iddcx_version: u32,
         pub max_monitors: u32,
         pub live_monitors: u32,
+    }
+
+    impl MonitorRef {
+        pub fn new(monitor_id: u32) -> Self {
+            MonitorRef { version: PROTOCOL_VERSION, size: std::mem::size_of::<Self>() as u32, monitor_id, reserved: 0 }
+        }
+    }
+
+    impl SetRenderAdapter {
+        pub fn new(luid_low: u32, luid_high: i32) -> Self {
+            SetRenderAdapter { version: PROTOCOL_VERSION, size: std::mem::size_of::<Self>() as u32, luid_low, luid_high }
+        }
     }
 
     impl AddMonitor {
@@ -275,13 +311,6 @@ mod tests {
     }
 
     #[test]
-    fn the_own_driver_is_on_hold() {
-        let p = OwnIddPlaceholder;
-        assert!(p.availability().reason().unwrap().starts_with(NOT_INSTALLED_PREFIX));
-        assert!(p.add(Mode { width: 1, height: 1, refresh_mhz: 60_000 }).is_err());
-    }
-
-    #[test]
     fn refresh_rates_become_fractions_and_text() {
         assert_eq!(refresh_fraction(60_000), (60, 1));
         assert_eq!(refresh_fraction(90_000), (90, 1));
@@ -301,6 +330,8 @@ mod tests {
         assert_eq!(IOCTL_ADD_MONITOR, 0x0023_E400);
         assert_eq!(IOCTL_REMOVE_MONITOR, 0x0023_E404);
         assert_eq!(IOCTL_GET_INFO, 0x0023_6408);
+        assert_eq!(IOCTL_SET_RENDER_ADAPTER, 0x0023_E410);
+        assert_eq!(IOCTL_GET_FRAME, 0x0023_6414);
         // Function codes >= 0x800 are the vendor range.
         assert!((IOCTL_ADD_MONITOR >> 2) & 0xFFF >= 0x800);
     }
@@ -309,8 +340,10 @@ mod tests {
     fn contract_structs_have_fixed_sizes() {
         // These sizes are part of the wire contract with the driver.
         assert_eq!(std::mem::size_of::<AddMonitor>(), 32);
-        assert_eq!(std::mem::size_of::<RemoveMonitor>(), 16);
-        assert_eq!(std::mem::size_of::<MonitorReply>(), 16);
+        assert_eq!(std::mem::size_of::<MonitorRef>(), 16);
+        assert_eq!(std::mem::size_of::<MonitorReply>(), 32);
+        assert_eq!(std::mem::size_of::<SetRenderAdapter>(), 16);
+        assert_eq!(std::mem::size_of::<FrameInfo>(), 40);
         assert_eq!(std::mem::size_of::<DriverInfo>(), 24);
         let a = AddMonitor::new(1600, 720, 59_940, 7);
         assert_eq!((a.version, a.size, a.refresh_num, a.refresh_den), (PROTOCOL_VERSION, 32, 2997, 50));

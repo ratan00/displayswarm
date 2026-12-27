@@ -1,0 +1,68 @@
+; DisplaySwarm Virtual Display: a user-mode (UMDF) indirect display driver.
+; The catalog is made and signed on the PC by install.ps1.
+
+[Version]
+PnpLockdown = 1
+Signature   = "$Windows NT$"
+ClassGUID   = {4D36E968-E325-11CE-BFC1-08002BE10318}
+Class       = Display
+ClassVer    = 2.0
+Provider    = %Provider%
+CatalogFile = displayswarm-idd.cat
+DriverVer   = 12/27/2026,0.2.0.0
+
+[Manufacturer]
+%Provider% = Models,NTamd64
+
+[Models.NTamd64]
+%DeviceName% = Idd_Install, Root\DisplaySwarmIdd
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+displayswarm-idd.dll = 1
+
+[DestinationDirs]
+Idd_Copy = 12,UMDF
+
+[Idd_Copy]
+displayswarm-idd.dll
+
+[Idd_Install.NT]
+CopyFiles = Idd_Copy
+
+[Idd_Install.NT.HW]
+AddReg = Idd_AddReg
+
+[Idd_AddReg]
+HKR,, "UpperFilters", 0x00010000, "IndirectKmd"
+HKR, "WUDF", "DeviceGroupId", 0x00000000, "DisplaySwarmIddGroup"
+; SYSTEM and administrators: everything. Interactive users: read and write, for the host.
+HKR,, "Security",, "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)"
+
+[Idd_Install.NT.Services]
+AddService = WUDFRd,0x000001fa,WUDFRD_ServiceInstall
+
+[WUDFRD_ServiceInstall]
+DisplayName   = %WudfRd%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\WUDFRd.sys
+
+[Idd_Install.NT.Wdf]
+UmdfService                = DisplaySwarmIdd, Idd_Umdf
+UmdfServiceOrder           = DisplaySwarmIdd
+UmdfKernelModeClientPolicy = AllowKernelModeClients
+
+[Idd_Umdf]
+UmdfLibraryVersion = 2.25.0
+ServiceBinary      = %12%\UMDF\displayswarm-idd.dll
+UmdfExtensions     = IddCx0102
+
+[Strings]
+Provider   = "DisplaySwarm"
+DeviceName = "DisplaySwarm Virtual Display"
+DiskName   = "DisplaySwarm Virtual Display"
+WudfRd     = "Windows Driver Foundation - User-mode Driver Framework Reflector"

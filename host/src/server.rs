@@ -1749,6 +1749,8 @@ struct SessionShared {
     /// Bitrate the phone asked for with `SetBitrate`, in kbps; 0 = none
     /// pending. Consumed by the encoder thread.
     bitrate_request: AtomicU32,
+    /// Frame rate limit while a device works off a backlog; 0 = none.
+    fps_limit: AtomicU32,
     injected: AtomicU64,
     /// False while the role takes no input (Sound only): input messages are
     /// dropped instead of injected, whatever the phone sends.
@@ -1775,6 +1777,7 @@ impl SessionShared {
             epoch: Instant::now(),
             last_rx_ms: AtomicU64::new(0),
             bitrate_request: AtomicU32::new(0),
+            fps_limit: AtomicU32::new(0),
             injected: AtomicU64::new(0),
             input_allowed: AtomicBool::new(true),
             audio_udp: std::sync::OnceLock::new(),
@@ -1901,12 +1904,17 @@ fn capture_loop(
     run: Arc<AtomicBool>,
     region_tx: Arc<watch::Sender<Option<OutputRegion>>>,
 ) {
-    let interval = Duration::from_micros(900_000 / target_fps.max(1) as u64);
+    let full_interval = Duration::from_micros(900_000 / target_fps.max(1) as u64);
     let mut next_allowed = Instant::now();
     let mut errors = 0u64;
     let mut last_region: Option<OutputRegion> = None;
 
     while shared.is_active() && run.load(Ordering::Relaxed) {
+        // A limit is meant exactly, so without the 10% above.
+        let interval = match shared.fps_limit.load(Ordering::Relaxed) {
+            0 => full_interval,
+            fps => full_interval.max(Duration::from_micros(1_000_000 / fps as u64)),
+        };
         let now = Instant::now();
         if now < next_allowed {
             std::thread::sleep((next_allowed - now).min(Duration::from_millis(10)));
@@ -1917,6 +1925,8 @@ fn capture_loop(
 
         // Publish lifecycle changes for the monitor (permission dialog etc.).
         let state = capturer.state();
+        let failed = matches!(state, CaptureState::Failed(_));
+        let live = state == CaptureState::Live;
         {
             let mut cell = state_cell.lock().unwrap_or_else(|e| e.into_inner());
             if *cell != state {
@@ -1927,7 +1937,10 @@ fn capture_loop(
         // Where this capture sits on the desktop, for the input mapping.
         // Only the capturer's own changes are published, so a corrected region
         // set after make_primary is not overwritten by the reported one.
-        let region = capturer.output_region();
+        // Asked only of a live capture: without one, a virtual monitor is looked
+        // up in the whole display layout, and on Windows doing that on every
+        // turn of this loop makes the desktop itself stutter.
+        let region = if live { capturer.output_region() } else { last_region };
         if region != last_region {
             last_region = region;
             region_tx.send_replace(region);
@@ -1947,7 +1960,8 @@ fn capture_loop(
                 if errors == 1 || errors % 100 == 0 {
                     log::warn!("Frame capture failed ({} so far): {:?}", errors, e);
                 }
-                std::thread::sleep(Duration::from_millis(16));
+                // A failed capture stays failed: just wait for the session to end or change.
+                std::thread::sleep(Duration::from_millis(if failed { 250 } else { 16 }));
             }
         }
     }
@@ -2481,6 +2495,7 @@ where
                 fps,
                 bitrate_kbps: plan.kbps,
                 adaptive: config.network.adaptive_bitrate && plan.adaptive,
+                via_usb: via_aoa,
                 qp,
                 target_kbps: config.bitrate_kbps,
                 allow_adaptive: config.network.adaptive_bitrate,
@@ -2628,7 +2643,8 @@ where
     let mut abr = env.adaptive.then(|| match env.manager.recent_link_kbps(&env.device_id) {
         Some(kbps) => crate::transport::bitrate::BitrateController::starting_at(env.bitrate_kbps, kbps),
         None => crate::transport::bitrate::BitrateController::new(env.bitrate_kbps),
-    });
+    }.over_usb(env.via_usb));
+    let mut pacer = env.via_usb.then(crate::transport::pacing::BacklogPacer::default);
     if let Some(ctl) = abr.as_ref().filter(|c| c.current() < env.bitrate_kbps) {
         let kbps = ctl.current();
         log::info!("Adaptive bitrate: resuming at {kbps} kbps, where this link last settled");
@@ -2637,6 +2653,8 @@ where
     }
     let mut last_reported_state: Option<CaptureState> = None;
     let mut input_only_reported = false;
+    // A command taken from the queue while looking for later resizes.
+    let mut deferred: Option<SessionCmd> = None;
 
     loop {
         tokio::select! {
@@ -2644,7 +2662,12 @@ where
                 shared.end(EndKind::ServerStopping, "server stopping");
                 break;
             }
-            Some(cmd) = cmd_rx.recv() => {
+            Some(cmd) = async {
+                match deferred.take() {
+                    Some(cmd) => Some(cmd),
+                    None => cmd_rx.recv().await,
+                }
+            } => {
                 match cmd {
                     SessionCmd::End(kind, why) => {
                         shared.end(kind, why);
@@ -2656,7 +2679,18 @@ where
                             break;
                         }
                     }
-                    SessionCmd::Resize { width, height } => {
+                    SessionCmd::Resize { mut width, mut height } => {
+                        // Each rebuild takes seconds and a device can turn again
+                        // meanwhile: only where it ended up counts.
+                        while let Ok(next) = cmd_rx.try_recv() {
+                            match next {
+                                SessionCmd::Resize { width: w, height: h } => (width, height) = (w, h),
+                                other => {
+                                    deferred = Some(other);
+                                    break;
+                                }
+                            }
+                        }
                         if let Err(e) = apply_resize(&env, &mut live, (width, height), &record, &shared, &frame_tx, &region_tx).await {
                             shared.end(EndKind::Error, e);
                             break;
@@ -2671,7 +2705,7 @@ where
                                 env.qp = plan.qp;
                                 env.bitrate_kbps = plan.kbps;
                                 env.adaptive = env.allow_adaptive && plan.adaptive;
-                                abr = env.adaptive.then(|| crate::transport::bitrate::BitrateController::new(env.bitrate_kbps));
+                                abr = env.adaptive.then(|| crate::transport::bitrate::BitrateController::new(env.bitrate_kbps).over_usb(env.via_usb));
                                 if let Err(e) = restart_pipeline(&env, &mut live, &record, &shared, &frame_tx, &region_tx).await {
                                     shared.end(EndKind::Error, e);
                                     break;
@@ -2835,6 +2869,16 @@ where
             let avg_enc_ms = if enc_n > 0 { enc_us as f64 / enc_n as f64 / 1000.0 } else { 0.0 };
             let phone = *shared.client_stats.lock().unwrap_or_else(|e| e.into_inner());
             let latency_ms = phone.map(|s| s.present_latency_us / 1000);
+            if let Some(p) = pacer.as_mut().filter(|_| state == CaptureState::Live) {
+                if let Some(limit) = p.update(latency_ms, fps.round() as u32) {
+                    let ms = latency_ms.unwrap_or(0);
+                    match limit {
+                        0 => log::info!("Frame pacing: full frame rate again (device delay {ms} ms)"),
+                        l => log::info!("Frame pacing: {l} fps, the device is {ms} ms behind"),
+                    }
+                    shared.fps_limit.store(limit, Ordering::Relaxed);
+                }
+            }
             if let Some(ctl) = abr.as_mut() {
                 if state == CaptureState::Live {
                     let next = ctl.update(crate::transport::bitrate::Sample {
@@ -2933,8 +2977,10 @@ struct SessionEnv {
     hello: Hello,
     fps: u32,
     bitrate_kbps: u32,
-    /// Adapt the bitrate to the link (network transports only).
+    /// Adapt the bitrate to the link.
     adaptive: bool,
+    /// Connected by USB, not over the network.
+    via_usb: bool,
     /// Constant-quality QP, or `None` to encode at `bitrate_kbps`.
     qp: Option<u32>,
     /// The configured bitrate, which the quality modes derive their ceiling from.

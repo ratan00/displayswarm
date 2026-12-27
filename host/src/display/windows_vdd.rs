@@ -29,8 +29,10 @@
 //!
 //! * The driver has no "add one monitor of this size": the phone's mode is
 //!   written into the settings file, then the count is raised, and every VDD
-//!   monitor is re-created. Other phones' monitors blink and their capture is
-//!   rebuilt ([`VirtualMonitor::locate`] re-finds them).
+//!   monitor is re-created. Doing that while a phone's monitor is being
+//!   captured has hung the desktop, so the driver is never reloaded while a
+//!   phone uses it: the first phone brings a spare monitor and the resolutions
+//!   of every phone seen before, and one that does not fit is refused.
 //! * Every reload restarts the driver's host process, which Windows records as
 //!   a crash; after five it stops the device (problem code 43) until it is
 //!   restarted. So only adding reloads, and only when the driver lacks the
@@ -86,6 +88,15 @@ pub const APPEAR_TIMEOUT: Duration = Duration::from_secs(15);
 /// After this long present but detached, the monitor is attached by hand.
 pub const ATTACH_AFTER: Duration = Duration::from_millis(1500);
 const POLL: Duration = Duration::from_millis(100);
+/// Monitors created beyond the ones in use, for the next phone to take: adding
+/// one later needs a reload, which re-creates the monitors in use, and doing
+/// that under a running capture has hung the whole desktop.
+const SPARE: u32 = 1;
+/// How long to watch for Windows putting a new spare monitor on the desktop.
+const SPARE_WATCH: Duration = Duration::from_secs(1);
+/// The resolutions phones have asked for, next to the settings file.
+const MODES_FILE: &str = "displayswarm-modes.txt";
+const MAX_KNOWN_MODES: usize = 12;
 /// A reload reports problem code 43 for a few seconds; one that still does
 /// after this long is a driver Windows stopped for good.
 const STOPPED_AFTER: Duration = Duration::from_secs(5);
@@ -342,7 +353,7 @@ pub struct DisplayTarget {
 impl DisplayTarget {
     fn place(&self) -> Option<MonitorPlace> {
         match (&self.gdi_name, self.region, self.active) {
-            (Some(n), Some(r), true) => Some(MonitorPlace { gdi_name: n.clone(), region: r }),
+            (Some(n), Some(r), true) => Some(MonitorPlace { gdi_name: n.clone(), region: r, driver_frames: None }),
             _ => None,
         }
     }
@@ -362,17 +373,16 @@ fn vdd_targets(all: &[DisplayTarget]) -> Vec<&DisplayTarget> {
     v
 }
 
-/// Which target is the monitor at `connector` (0-based) after a count change:
-/// the only VDD target that was not there before, or, when a reload renumbered
-/// several, the one at that position in connector order.
-pub fn find_added(before: &[DisplayTarget], after: &[DisplayTarget], connector: u32) -> Option<DisplayTarget> {
-    let known: Vec<u32> = before.iter().filter(|t| t.vdd).map(|t| t.target_id).collect();
-    let fresh: Vec<&DisplayTarget> = vdd_targets(after).into_iter().filter(|t| !known.contains(&t.target_id)).collect();
-    match fresh.as_slice() {
-        [one] => Some((*one).clone()),
-        [] => None,
-        _ => vdd_targets(after).get(connector as usize).map(|t| (*t).clone()),
-    }
+/// The resolutions in a [`MODES_FILE`]: `width height refresh_mhz` per line.
+fn parse_modes(text: &str) -> Vec<Mode> {
+    text.lines()
+        .filter_map(|l| {
+            let mut n = l.split_whitespace().map(|v| v.parse::<u32>().ok());
+            let (width, height, refresh_mhz) = (n.next()??, n.next()??, n.next()??);
+            let sane = (160..=8192).contains(&width) && (160..=8192).contains(&height);
+            (sane && (1_000..=500_000).contains(&refresh_mhz)).then_some(Mode { width, height, refresh_mhz })
+        })
+        .collect()
 }
 
 /// The target of a known monitor now: by id, else by connector position.
@@ -775,15 +785,34 @@ impl<S: VddSystem> VddProvider<S> {
             st.original = Some(text);
         }
         let original = st.original.clone().unwrap_or_default();
-        let before = sys.targets();
+        let known = self.remember_mode(mode);
+        let alone = st.slots.is_empty();
+        let present = vdd_targets(&sys.targets()).len() as u32;
         st.next_id += 1;
         let id = st.next_id;
         let connector = st.slots.take(id, mode);
-        // A monitor an earlier phone left (detached, see `release`) is reused
-        // as it is: reload only when the driver lacks the monitor or the mode.
-        let present = vdd_targets(&before).len() as u32;
-        let needs_reload =
-            st.slots.count() > present || !st.loaded.as_deref().is_some_and(|loaded| offers(loaded, mode));
+        // A monitor that is there already (a spare, or one an earlier phone
+        // left, see `release`) is used as it is: reload only when the driver
+        // lacks the monitor or the mode.
+        let loaded = st.loaded.clone().unwrap_or_default();
+        let loaded_offers = |m: Mode| offers(&loaded, m);
+        let needs_reload = if alone {
+            st.slots.count() + SPARE > present || !known.iter().all(|m| loaded_offers(*m))
+        } else {
+            let lacking = st.slots.count() > present || !loaded_offers(mode);
+            if lacking {
+                st.slots.free(id);
+                return Err(DisplayError::Unsupported {
+                    what: format!(
+                        "Another device is using a virtual monitor, and the display driver has none ready for {}. Adding \
+                         one now could freeze the PC. Disconnect the other devices and connect them again (this \
+                         resolution is remembered), or use Mirror on this device.",
+                        mode_label(mode)
+                    ),
+                });
+            }
+            false
+        };
         let mut settings = st.slots.settings(&original);
         // Keep what the driver offers already (a rotated phone comes back with
         // its other orientation), so flipping back needs no reload of its own.
@@ -794,10 +823,15 @@ impl<S: VddSystem> VddProvider<S> {
                 }
             }
         }
-        // The phone's other orientation comes along, so turning it needs no
-        // reload: Windows stops the driver after a handful of them.
-        settings = add_mode(&settings, Mode { width: mode.height, height: mode.width, ..mode });
-        let count = st.slots.count();
+        // Every phone seen before comes along, in both orientations, so that
+        // joining or turning needs no reload: Windows stops the driver after a
+        // handful of them.
+        for m in &known {
+            settings = add_mode(&settings, *m);
+            settings = add_mode(&settings, Mode { width: m.height, height: m.width, ..*m });
+        }
+        let count = st.slots.count() + SPARE;
+        settings = set_count(&settings, count);
         let mut result = Ok(());
         if needs_reload {
             result = sys
@@ -809,7 +843,7 @@ impl<S: VddSystem> VddProvider<S> {
             }
         }
         let reloaded_after = sys.now().saturating_duration_since(started);
-        let result = result.and_then(|()| self.wait_for(needs_reload.then_some(&before), connector, mode, needs_reload, cancel));
+        let result = result.and_then(|()| self.wait_for(needs_reload.then_some(count), connector, mode, alone, cancel));
         match result {
             Ok(target) => {
                 log::debug!(
@@ -820,7 +854,7 @@ impl<S: VddSystem> VddProvider<S> {
                 st.targets.retain(|(i, _)| *i != id);
                 st.targets.push((id, target.target_id));
                 if needs_reload {
-                    self.reapply_others(&mut st, id);
+                    self.detach_spares(&st);
                 }
                 log::info!(
                     "Virtual Display Driver monitor {} ({}) for connector {connector}",
@@ -844,44 +878,70 @@ impl<S: VddSystem> VddProvider<S> {
         }
     }
 
-    /// After a reload re-created every VDD monitor: puts the other phones'
-    /// monitors back at their modes (Windows may bring a re-created monitor
-    /// back at the driver's first mode) and re-reads their target ids.
-    fn reapply_others(&self, st: &mut State, except: u64) {
+    /// Adds `mode` to the resolutions phones have asked for, and returns them
+    /// all (newest last). A file that cannot be written only costs a reload
+    /// later.
+    fn remember_mode(&self, mode: Mode) -> Vec<Mode> {
         let sys = &self.inner.sys;
-        let all = sys.targets();
-        for (id, connector, mode) in st.slots.entries() {
-            if id == except {
-                continue;
-            }
-            let known = st.targets.iter().find(|(i, _)| *i == id).map(|(_, t)| *t).unwrap_or(u32::MAX);
-            let Some(t) = relocate(&all, known, connector) else { continue };
-            st.targets.retain(|(i, _)| *i != id);
-            st.targets.push((id, t.target_id));
-            if let Some(place) = t.place() {
-                if place.region.width != mode.width || place.region.height != mode.height {
-                    if let Err(e) = sys.set_mode(&place.gdi_name, mode, None) {
-                        log::warn!("Could not put {} back to {}: {e}", place.gdi_name, mode_label(mode));
+        let path = sys.settings_dir().join(MODES_FILE);
+        let mut modes = parse_modes(&sys.read(&path).unwrap_or_default());
+        let turned = Mode { width: mode.height, height: mode.width, ..mode };
+        if modes.contains(&mode) || modes.contains(&turned) {
+            return modes;
+        }
+        modes.push(mode);
+        let from = modes.len().saturating_sub(MAX_KNOWN_MODES);
+        modes.drain(..from);
+        let text: String = modes.iter().map(|m| format!("{} {} {}\n", m.width, m.height, m.refresh_mhz)).collect();
+        if let Err(e) = sys.write(&path, &text) {
+            log::warn!("Could not remember the resolution {}: {e}", mode_label(mode));
+        }
+        modes
+    }
+
+    /// After a reload: Windows may extend the desktop onto the spare monitor.
+    /// Takes it off again; nobody could see what is on it.
+    fn detach_spares(&self, st: &State) {
+        let sys = &self.inner.sys;
+        let used: Vec<u32> = st.slots.entries().iter().map(|(_, connector, _)| *connector).collect();
+        let start = sys.now();
+        loop {
+            let all = sys.targets();
+            let mut found = false;
+            for (i, t) in vdd_targets(&all).into_iter().enumerate() {
+                let connector = i as u32;
+                if connector < st.slots.baseline || used.contains(&connector) {
+                    continue;
+                }
+                if let Some(place) = t.place() {
+                    found = true;
+                    if let Err(e) = sys.detach(&place.gdi_name) {
+                        log::warn!("Could not take the spare monitor {} off the desktop: {e}", place.gdi_name);
                     }
                 }
             }
+            if found || sys.now().saturating_duration_since(start) >= SPARE_WATCH {
+                return;
+            }
+            sys.sleep(POLL);
         }
     }
 
     /// Waits for the monitor at `connector` to be on the desktop at `mode`,
-    /// attaching it and setting its mode when Windows did not. With `before`
-    /// (the targets before a reload) a new monitor is told apart from the ones
-    /// that were there; without it, it is found by position.
+    /// attaching it and setting its mode when Windows did not. It is found by
+    /// position; after a reload that makes `created` monitors, only once they
+    /// are all there. `alone`: no other phone has a monitor, so the driver may
+    /// be restarted as a last resort.
     fn wait_for(
         &self,
-        before: Option<&Vec<DisplayTarget>>,
+        created: Option<u32>,
         connector: u32,
         mode: Mode,
-        reloaded: bool,
+        alone: bool,
         cancel: &AtomicBool,
     ) -> Result<DisplayTarget, DisplayError> {
         let sys = &self.inner.sys;
-        let mut before = before;
+        let reloaded = created.is_some();
         let mut start = sys.now();
         let mut attach_tried = false;
         let mut restarted = false;
@@ -894,9 +954,11 @@ impl<S: VddSystem> VddProvider<S> {
             }
             let attach_after = if restarted { ATTACH_AFTER } else { attach_after };
             let after = sys.targets();
-            // A reused slot is not new: find it by position.
-            let added = before.and_then(|b| find_added(b, &after, connector));
-            let found = added.or_else(|| vdd_targets(&after).get(connector as usize).map(|t| (*t).clone()));
+            let there = vdd_targets(&after);
+            // Fewer than asked for after a while: make do with what is there.
+            let complete = created.map_or(true, |n| there.len() as u32 >= n)
+                || sys.now().saturating_duration_since(start) >= STOPPED_AFTER;
+            let found = there.get(connector as usize).filter(|_| complete).map(|t| (*t).clone());
             if let Some(t) = found {
                 if let Some(place) = t.place() {
                     // Windows may have put it on top of another monitor.
@@ -935,15 +997,13 @@ impl<S: VddSystem> VddProvider<S> {
                 }
                 // Last resort, once: re-add the device so it re-reads its
                 // settings. Needs administrator rights; harmless when it fails.
-                if let Some(d) = sys.driver() {
+                if let Some(d) = sys.driver().filter(|_| alone) {
                     match sys.restart_device(&d.instance_id) {
                         Ok(()) => {
                             log::info!("Restarted the Virtual Display Driver device to load its settings");
-                            // Every monitor is created anew, often under its old
-                            // id and off the desktop: find it by position, and
-                            // attach it like any other.
+                            // Every monitor is created anew, often off the
+                            // desktop: attach it like any other.
                             restarted = true;
-                            before = None;
                             attach_tried = false;
                             start = sys.now();
                             continue;
@@ -1121,6 +1181,7 @@ pub mod fake {
         pub writable: bool,
         pub pipe_up: bool,
         pub commands: Vec<String>,
+        pub last_command_at: Duration,
         /// Monitors the driver currently exposes (from the file at the last reload).
         pub vdd_count: u32,
         /// The file as the driver last read it.
@@ -1135,6 +1196,7 @@ pub mod fake {
         /// New monitors arrive detached (Windows did not extend onto them).
         pub arrive_detached: bool,
         pub attach_calls: u32,
+        pub attach_fails: bool,
         pub set_modes: Vec<(String, Mode, Option<(i32, i32)>)>,
         pub modes: HashMap<u32, Mode>,
         /// A reload leaves the driver without monitors (it "crashed").
@@ -1169,6 +1231,7 @@ pub mod fake {
                     writable: true,
                     pipe_up: true,
                     commands: Vec::new(),
+                    last_command_at: Duration::ZERO,
                     vdd_count: 0,
                     loaded_xml: xml.to_string(),
                     next_target: 100,
@@ -1177,6 +1240,7 @@ pub mod fake {
                     detached: Vec::new(),
                     arrive_detached: false,
                     attach_calls: 0,
+                    attach_fails: false,
                     set_modes: Vec::new(),
                     modes: HashMap::new(),
                     reload_breaks: false,
@@ -1275,6 +1339,7 @@ pub mod fake {
                 return PipeResult::NoPipe;
             }
             s.commands.push(command.to_string());
+            s.last_command_at = s.elapsed;
             if let Some(n) = command.strip_prefix("SETDISPLAYCOUNT ") {
                 let n: u32 = n.trim().parse().unwrap_or(1);
                 let path = Path::new(DIR).join(SETTINGS_FILE);
@@ -1342,6 +1407,9 @@ pub mod fake {
         fn attach(&self, target_id: u32) -> Result<(), String> {
             let mut s = self.lock();
             s.attach_calls += 1;
+            if s.attach_fails {
+                return Err("no".into());
+            }
             s.detached.retain(|t| *t != target_id);
             Ok(())
         }
@@ -1389,6 +1457,11 @@ mod tests {
 
     const PHONE: Mode = Mode { width: 1600, height: 720, refresh_mhz: 90_000 };
     const TABLET: Mode = Mode { width: 2000, height: 1200, refresh_mhz: 60_000 };
+
+    fn reloads_and_restarts(p: &VddProvider<FakeVdd>) -> (usize, u32) {
+        let s = sys(p).lock();
+        (s.commands.len(), s.restarts)
+    }
 
     #[test]
     fn count_is_read_and_replaced_ignoring_comments() {
@@ -1493,15 +1566,11 @@ mod tests {
     }
 
     #[test]
-    fn a_new_monitor_is_found_by_diff_or_by_position() {
+    fn a_monitor_is_found_by_id_or_by_position() {
         let t = |id: u32, vdd: bool| DisplayTarget { vdd, target_id: id, active: true, gdi_name: None, region: None };
-        let before = vec![t(1, false), t(100, true)];
         let after = vec![t(1, false), t(100, true), t(101, true)];
-        assert_eq!(find_added(&before, &after, 1).unwrap().target_id, 101);
         // A reload that renumbered every VDD target: pick connector order.
         let renumbered = vec![t(1, false), t(205, true), t(204, true)];
-        assert_eq!(find_added(&before, &renumbered, 1).unwrap().target_id, 205);
-        assert!(find_added(&before, &before, 1).is_none());
         assert_eq!(relocate(&renumbered, 101, 0).unwrap().target_id, 204, "gone by id: by position");
         assert_eq!(relocate(&after, 101, 0).unwrap().target_id, 101);
     }
@@ -1512,10 +1581,12 @@ mod tests {
         assert!(p.availability().is_yes());
         let m = p.add(PHONE).unwrap();
         let fake = sys(&p);
-        assert_eq!(fake.lock().commands, vec!["SETDISPLAYCOUNT 2"]);
+        assert_eq!(fake.lock().commands, vec!["SETDISPLAYCOUNT 3"], "the phone's monitor and a spare");
+        let spare = fake.lock().vdd_ids[2];
+        assert!(fake.lock().detached.contains(&spare), "the spare is not on the desktop");
         assert!(!fake.lock().commands.iter().any(|c| c.contains("RELOAD_DRIVER")));
         let xml = fake.settings();
-        assert_eq!(effective_count(&xml), 2);
+        assert_eq!(effective_count(&xml), 3);
         assert!(offers(&xml, PHONE));
         assert!(fake.has_backup());
         let place = m.locate().unwrap();
@@ -1526,7 +1597,7 @@ mod tests {
         drop(m);
         assert_eq!(fake.settings(), XML, "the user's file is back byte for byte");
         assert!(!fake.has_backup());
-        assert_eq!(fake.lock().commands, vec!["SETDISPLAYCOUNT 2"], "a release never reloads the driver");
+        assert_eq!(fake.lock().commands, vec!["SETDISPLAYCOUNT 3"], "a release never reloads the driver");
         assert!(fake.lock().detached.contains(&id), "the monitor is off the desktop");
     }
 
@@ -1540,7 +1611,7 @@ mod tests {
             drop(m);
         }
         let fake = sys(&p);
-        assert_eq!(fake.lock().commands, vec!["SETDISPLAYCOUNT 2"], "one reload for five sessions");
+        assert_eq!(fake.lock().commands, vec!["SETDISPLAYCOUNT 3"], "one reload for five sessions");
         assert_eq!(fake.settings(), XML);
         assert!(!fake.has_backup());
         // A phone with a mode the driver was not loaded with still needs one.
@@ -1620,18 +1691,17 @@ mod tests {
     #[test]
     fn reloads_are_spaced_by_the_cooldown() {
         let p = provider(FakeVdd::new(XML));
-        let a = p.add(PHONE).unwrap();
-        let t0 = sys(&p).lock().elapsed;
-        let b = p.add(TABLET).unwrap();
-        assert!(sys(&p).lock().elapsed - t0 >= RELOAD_COOLDOWN);
-        assert_eq!(sys(&p).lock().commands, vec!["SETDISPLAYCOUNT 2", "SETDISPLAYCOUNT 3"]);
-        drop(b);
-        drop(a);
+        drop(p.add(PHONE).unwrap());
+        let t0 = sys(&p).lock().last_command_at;
+        drop(p.add(TABLET).unwrap());
+        assert!(sys(&p).lock().last_command_at - t0 >= RELOAD_COOLDOWN);
+        assert_eq!(sys(&p).lock().commands, vec!["SETDISPLAYCOUNT 3", "SETDISPLAYCOUNT 3"]);
     }
 
     #[test]
     fn an_earlier_phone_leaving_detaches_its_monitor_and_keeps_the_later_one() {
         let p = provider(FakeVdd::new(XML));
+        p.remember_mode(TABLET);
         let first = p.add(PHONE).unwrap();
         let second = p.add(TABLET).unwrap();
         let second_before = second.locate().unwrap();
@@ -1665,15 +1735,61 @@ mod tests {
     }
 
     #[test]
-    fn a_renumbering_reload_still_finds_each_phone() {
+    fn a_second_phone_joins_without_touching_the_first_ones_monitor() {
         let fake = FakeVdd::new(XML);
-        fake.lock().renumber = true;
+        fake.lock().renumber = true; // a reload would show
         let p = provider(fake);
+        p.remember_mode(TABLET);
         let first = p.add(PHONE).unwrap();
-        let _second = p.add(TABLET).unwrap();
-        // The first phone's target id changed in the second reload; it is found by position.
-        let place = first.locate().unwrap();
-        assert_eq!((place.region.width, place.region.height), (1600, 720));
+        let ids = sys(&p).lock().vdd_ids.clone();
+        let second = p.add(TABLET).unwrap();
+        assert_eq!(sys(&p).lock().commands.len(), 1, "no reload while a phone uses the driver");
+        assert_eq!(sys(&p).lock().vdd_ids, ids);
+        let (a, b) = (first.locate().unwrap(), second.locate().unwrap());
+        assert_eq!((a.region.width, a.region.height), (1600, 720));
+        assert_eq!((b.region.width, b.region.height), (2000, 1200));
+        assert_ne!(a.region.x, b.region.x, "side by side");
+    }
+
+    #[test]
+    fn a_phone_the_driver_is_not_ready_for_is_refused_while_another_is_on() {
+        let p = provider(FakeVdd::new(XML));
+        let first = p.add(PHONE).unwrap();
+        let before = first.locate().unwrap();
+        let e = p.add(TABLET).err().expect("its resolution is not loaded");
+        assert!(e.summary().contains("Mirror"), "{}", e.summary());
+        assert_eq!(sys(&p).lock().commands.len(), 1);
+        assert_eq!(first.locate().unwrap().gdi_name, before.gdi_name, "the first phone notices nothing");
+        // Its resolution is remembered: once the first phone comes back, both fit.
+        drop(first);
+        let _first = p.add(PHONE).unwrap();
+        assert_eq!(sys(&p).lock().commands.len(), 2);
+        let _second = p.add(TABLET).expect("ready for it now");
+        // A third one would need another monitor.
+        assert!(p.add(PHONE).is_err());
+        assert_eq!(reloads_and_restarts(&p), (2, 0));
+    }
+
+    #[test]
+    fn a_monitor_that_does_not_attach_never_restarts_a_driver_in_use() {
+        let p = provider(FakeVdd::new(XML));
+        p.remember_mode(TABLET);
+        let first = p.add(PHONE).unwrap();
+        sys(&p).lock().attach_fails = true;
+        assert!(p.add(TABLET).is_err());
+        assert_eq!(reloads_and_restarts(&p), (1, 0));
+        assert!(first.locate().is_some());
+    }
+
+    #[test]
+    fn remembered_resolutions_survive_a_damaged_file() {
+        assert_eq!(parse_modes("1600 720 90000\njunk\n5 5 5\n2000 1200\n2000 1200 60000\n"), vec![PHONE, TABLET]);
+        let p = provider(FakeVdd::new(XML));
+        for i in 0..20 {
+            p.remember_mode(Mode { width: 1000 + i, height: 700, refresh_mhz: 60_000 });
+        }
+        assert_eq!(p.remember_mode(PHONE).len(), MAX_KNOWN_MODES);
+        assert_eq!(p.remember_mode(Mode { width: 720, height: 1600, ..PHONE }).last(), Some(&PHONE), "a turned phone is no new one");
     }
 
     #[test]
@@ -1753,8 +1869,8 @@ mod tests {
 
     #[test]
     fn a_crash_backup_is_restored_at_start() {
-        // The killed run's file, loaded by the driver: two monitors, the phone's mode.
-        let ours = set_count(&add_mode(XML, PHONE), 2);
+        // The killed run's file, loaded by the driver: the phone's monitor and mode, and a spare.
+        let ours = set_count(&add_mode(XML, PHONE), 3);
         let fake = FakeVdd::new(&ours);
         {
             let mut s = fake.lock();

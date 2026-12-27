@@ -6,7 +6,8 @@
 //! Extend (the layout backend is `windows_layout`).
 
 use super::model::Capabilities;
-use super::virtual_monitor::{select, OwnIddPlaceholder, ProviderKind, VirtualMonitorProvider};
+use super::virtual_monitor::{select, ProviderKind, VirtualMonitorProvider};
+use super::windows_idd::IddProvider;
 use super::windows_vdd::{VddProvider, ANY_VERSION_ENV};
 use super::windows_vdd_sys::WinVdd;
 use std::sync::{Arc, OnceLock};
@@ -51,20 +52,21 @@ pub fn recover_leftovers() {
     vdd().hint_idle_monitors();
 }
 
-/// Which provider adds monitors here: our own driver (on hold, never
-/// available yet), then the Virtual Display Driver. `Err` is the reason Extend
+/// Which provider adds monitors here: our own driver, then the Virtual
+/// Display Driver. `Err` is the reason Extend
 /// is refused.
 fn choose_provider() -> Result<ProviderKind, String> {
-    select(&[
-        (ProviderKind::OwnIdd, OwnIddPlaceholder.availability()),
-        (ProviderKind::Vdd, vdd().availability()),
-    ])
+    let own = IddProvider.availability();
+    if own.is_yes() {
+        return Ok(ProviderKind::OwnIdd); // the other driver is left alone
+    }
+    select(&[(ProviderKind::OwnIdd, own), (ProviderKind::Vdd, vdd().availability())])
 }
 
 /// The provider to add the phone's monitor with, or why there is none.
 pub fn virtual_monitor_provider() -> Result<Arc<dyn VirtualMonitorProvider>, String> {
     Ok(match choose_provider()? {
-        ProviderKind::OwnIdd => Arc::new(OwnIddPlaceholder),
+        ProviderKind::OwnIdd => Arc::new(IddProvider),
         ProviderKind::Vdd => Arc::new(vdd().clone()),
     })
 }

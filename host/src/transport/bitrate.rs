@@ -1,10 +1,11 @@
 //! Adaptive bitrate for network transports (Wi-Fi), AIMD style: back off
 //! multiplicatively when the link shows congestion, creep back up additively
-//! while it is clean. USB has bandwidth to spare and does not use this.
+//! while it is clean.
 //!
 //! Congestion is: the phone dropped frames since the last sample, the host's
 //! sender dropped frames, or the phone's present latency grew well past its
-//! recent floor for two samples in a row.
+//! recent floor for two samples in a row. Over USB only the host's own sender
+//! falling behind counts ([`BitrateController::over_usb`]).
 
 use std::time::Duration;
 
@@ -35,6 +36,7 @@ const CLEAN_BEFORE_INCREASE: u32 = 3;
 pub struct BitrateController {
     max_kbps: u32,
     current: u32,
+    usb: bool,
     latency_floor: Option<u32>,
     last_phone_dropped: Option<u32>,
     last_host_dropped: Option<u64>,
@@ -51,6 +53,7 @@ impl BitrateController {
         Self {
             max_kbps,
             current: max_kbps,
+            usb: false,
             latency_floor: None,
             last_phone_dropped: None,
             last_host_dropped: None,
@@ -66,6 +69,15 @@ impl BitrateController {
         let mut c = Self::new(max_kbps);
         c.current = start_kbps.clamp(MIN_KBPS, c.max_kbps);
         c
+    }
+
+    /// The link is a USB cable: it holds the sender back when it is full, so
+    /// late or dropped frames on the device alone mean a slow device (see
+    /// `pacing`), and fewer bits would only cost quality, plus an encoder
+    /// restart of seconds where a driver cannot change its bitrate live.
+    pub fn over_usb(mut self, usb: bool) -> Self {
+        self.usb = usb;
+        self
     }
 
     pub fn current(&self) -> u32 {
@@ -102,7 +114,7 @@ impl BitrateController {
         }
 
         self.hold = self.hold.saturating_sub(1);
-        if phone_drops || host_drops || latency_bad {
+        if host_drops || (!self.usb && (phone_drops || latency_bad)) {
             self.clean = 0;
             if self.hold > 0 {
                 return None;
@@ -243,6 +255,16 @@ mod tests {
             c.update(Sample { phone_dropped: dropped, ..clean(30) });
         }
         assert_eq!(c.current(), MIN_KBPS);
+    }
+
+    #[test]
+    fn over_usb_a_slow_device_does_not_cost_bitrate() {
+        let mut c = BitrateController::new(20_000).over_usb(true);
+        c.update(clean(30));
+        for dropped in 1..30 {
+            assert_eq!(c.update(Sample { phone_dropped: dropped, ..clean(200) }), None);
+        }
+        assert_eq!(c.update(Sample { host_dropped: 3, phone_dropped: 30, ..clean(200) }), Some(14_000), "a full cable does");
     }
 
     #[test]

@@ -141,6 +141,8 @@ pub struct ResilientSource {
     failed: Option<String>,
     fails: u32,
     next_try: Instant,
+    /// What `set_output_size` said, for `inner` and every capture after it.
+    out_size: Option<(u32, u32)>,
 }
 
 const MAX_REOPENS: u32 = 40;
@@ -152,7 +154,7 @@ impl ResilientSource {
         open: impl Fn() -> Result<Box<dyn RawSource>, String> + Send + 'static,
         watch: TopologyWatch,
     ) -> Self {
-        ResilientSource { inner: Some(first), open: Box::new(open), watch, failed: None, fails: 0, next_try: Instant::now() }
+        ResilientSource { inner: Some(first), open: Box::new(open), watch, failed: None, fails: 0, next_try: Instant::now(), out_size: None }
     }
 }
 
@@ -172,7 +174,10 @@ impl RawSource for ResilientSource {
         if self.inner.is_none() {
             if now >= self.next_try && self.failed.is_none() {
                 match (self.open)() {
-                    Ok(s) => {
+                    Ok(mut s) => {
+                        if let Some((w, h)) = self.out_size {
+                            s.set_output_size(w, h);
+                        }
                         log::info!("Capture re-created: {}", s.describe());
                         self.inner = Some(s);
                     }
@@ -208,6 +213,13 @@ impl RawSource for ResilientSource {
         }
     }
 
+    fn set_output_size(&mut self, width: u32, height: u32) {
+        self.out_size = Some((width, height));
+        if let Some(s) = &mut self.inner {
+            s.set_output_size(width, height);
+        }
+    }
+
     fn describe(&self) -> String {
         self.inner.as_ref().map_or_else(|| "monitor (re-creating the capture)".to_string(), |s| s.describe())
     }
@@ -240,11 +252,19 @@ pub struct VirtualMonitorSource {
     watch: Option<TopologyWatch>,
     /// Rebuilds in a row that produced no frame.
     rebuilds: u32,
+    /// Since when the monitor is not on the desktop.
+    missing_since: Option<Instant>,
     next_try: Instant,
+    /// What `set_output_size` said, for `inner` and every capture after it.
+    out_size: Option<(u32, u32)>,
 }
 
-/// Rebuilds of a dead capture before giving up (a monitor that stays gone).
+/// Rebuilds of a dead capture before giving up.
 const MAX_REBUILDS: u32 = 20;
+/// How long the monitor may be off the desktop before giving up: another phone
+/// joining reloads the driver, and a driver Windows stopped meanwhile takes a
+/// device restart to come back.
+const MISSING_FOR: Duration = Duration::from_secs(30);
 const REBUILD_GAP: Duration = Duration::from_millis(250);
 
 impl VirtualMonitorSource {
@@ -276,7 +296,9 @@ impl VirtualMonitorSource {
             cancel,
             watch: None,
             rebuilds: 0,
+            missing_since: None,
             next_try: Instant::now(),
+            out_size: None,
         }
     }
 
@@ -320,21 +342,33 @@ impl VirtualMonitorSource {
         if self.inner.is_some() || Instant::now() < self.next_try {
             return;
         }
-        if self.rebuilds >= MAX_REBUILDS {
+        let gone = self.missing_since.is_some_and(|t| t.elapsed() >= MISSING_FOR);
+        if self.rebuilds >= MAX_REBUILDS || gone {
             self.failed = Some(format!("the virtual monitor ({}) cannot be captured any more", monitor.describe()));
             return;
         }
-        self.rebuilds += 1;
         self.next_try = Instant::now() + REBUILD_GAP;
         match monitor.locate() {
-            Some(place) => match (self.open)(&place) {
-                Ok(s) => {
-                    log::info!("Capturing virtual monitor {} at {:?}", place.gdi_name, place.region);
-                    self.inner = Some(s);
+            Some(place) => {
+                self.rebuilds += 1;
+                self.missing_since = None;
+                match (self.open)(&place) {
+                    Ok(mut s) => {
+                        if let Some((w, h)) = self.out_size {
+                            s.set_output_size(w, h);
+                        }
+                        log::info!("Capturing virtual monitor {} at {:?}", place.gdi_name, place.region);
+                        self.inner = Some(s);
+                    }
+                    Err(e) => log::warn!("Could not capture virtual monitor {}: {e}", place.gdi_name),
                 }
-                Err(e) => log::warn!("Could not capture virtual monitor {}: {e}", place.gdi_name),
-            },
-            None => log::debug!("Virtual monitor not on the desktop right now"),
+            }
+            None => {
+                if self.missing_since.is_none() {
+                    log::info!("The virtual monitor is off the desktop; waiting for it to come back");
+                    self.missing_since = Some(Instant::now());
+                }
+            }
         }
     }
 }
@@ -360,6 +394,13 @@ impl RawSource for VirtualMonitorSource {
                 std::thread::sleep(timeout.min(Duration::from_millis(50)));
                 Ok(None)
             }
+        }
+    }
+
+    fn set_output_size(&mut self, width: u32, height: u32) {
+        self.out_size = Some((width, height));
+        if let Some(s) = &mut self.inner {
+            s.set_output_size(width, height);
         }
     }
 
@@ -686,6 +727,9 @@ impl WindowsCapturer {
                     label,
                     move |cancel| provider.add_cancellable(mode, &cancel).map_err(|e| e.summary()),
                     |place: &MonitorPlace| {
+                        if let Some(id) = place.driver_frames {
+                            return Ok(Box::new(super::windows_idd::IddSource::new(place, id)?) as Box<dyn RawSource>);
+                        }
                         let mon = sys::monitor_named(&place.gdi_name)
                             .ok_or_else(|| format!("{} is not on the desktop", place.gdi_name))?;
                         match WgcSource::for_monitor(&mon) {
@@ -1007,7 +1051,7 @@ mod tests {
 
     impl VirtualMonitor for FakeMonitor {
         fn locate(&self) -> Option<MonitorPlace> {
-            Some(MonitorPlace { gdi_name: r"\\.\DISPLAY7".into(), region: OutputRegion { x: 1920, y: 0, width: 4, height: 4 } })
+            Some(MonitorPlace { gdi_name: r"\\.\DISPLAY7".into(), region: OutputRegion { x: 1920, y: 0, width: 4, height: 4 }, driver_frames: None })
         }
         fn describe(&self) -> String {
             "fake monitor".into()
@@ -1234,6 +1278,67 @@ mod tests {
             let _ = src.next_raw(Duration::ZERO);
         }
         assert!(src.failure().unwrap().contains("cannot be captured"));
+    }
+
+    type Sizes = std::sync::Arc<std::sync::Mutex<Vec<(u32, u32, u32)>>>;
+
+    /// Records `(which capture, width, height)` of every `set_output_size`.
+    struct SizeProbe(u32, Sizes, bool);
+
+    impl RawSource for SizeProbe {
+        fn next_raw(&mut self, _t: Duration) -> Result<Option<RawFrame>, BoxError> {
+            Ok(None)
+        }
+        fn describe(&self) -> String {
+            "sized".into()
+        }
+        fn failure(&self) -> Option<String> {
+            self.2.then(|| "closed".to_string())
+        }
+        fn set_output_size(&mut self, w: u32, h: u32) {
+            self.1.lock().unwrap().push((self.0, w, h));
+        }
+    }
+
+    /// Opens captures of which the first is dead.
+    fn open_sized(sizes: &Sizes) -> impl Fn() -> Result<Box<dyn RawSource>, String> + Send + 'static {
+        let (sizes, n) = (sizes.clone(), std::sync::atomic::AtomicU32::new(0));
+        move || {
+            let k = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Box::new(SizeProbe(k, sizes.clone(), k == 0)) as Box<dyn RawSource>)
+        }
+    }
+
+    #[test]
+    fn a_mirror_capture_and_its_replacement_learn_the_output_size() {
+        let sizes = Sizes::default();
+        let sig = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let open = open_sized(&sizes);
+        let src = ResilientSource::new(open().unwrap(), open, watch_of(&sig));
+        let mut cap = WindowsCapturer::from_source(Box::new(src), 1600, 720, None);
+        assert_eq!(*sizes.lock().unwrap(), [(0, 1600, 720)]);
+        let _ = cap.next_frame(Duration::ZERO);
+        assert_eq!(*sizes.lock().unwrap(), [(0, 1600, 720), (1, 1600, 720)]);
+    }
+
+    #[test]
+    fn a_virtual_capture_and_its_replacement_learn_the_output_size() {
+        let sizes = Sizes::default();
+        let open = open_sized(&sizes);
+        let src = VirtualMonitorSource::start(
+            "fake".into(),
+            |_| Ok(Box::new(FakeMonitor { dropped: Default::default() }) as Box<dyn VirtualMonitor>),
+            move |_: &MonitorPlace| open(),
+        );
+        // The size is set before there is any capture to tell.
+        let mut cap = WindowsCapturer::from_source(Box::new(src), 1600, 720, None);
+        for _ in 0..100 {
+            let _ = cap.next_frame(Duration::from_millis(10));
+            if sizes.lock().unwrap().len() >= 2 {
+                break;
+            }
+        }
+        assert_eq!(*sizes.lock().unwrap(), [(0, 1600, 720), (1, 1600, 720)]);
     }
 
     fn win(hwnd: isize, title: &str, pid: u32) -> WindowInfo {

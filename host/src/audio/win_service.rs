@@ -8,7 +8,7 @@
 //! logged and ignored). The phone's latency reports still feed the multi-phone
 //! sync hub, which tells the phones how long to buffer.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use super::codec::{FrameChunker, OpusSender, SilenceGate};
@@ -32,17 +32,19 @@ pub struct AudioManager {
     /// Bits of `SERVICE_*` the phone has switched on; 0 until its first message.
     enabled: u8,
     out: Option<AudioOutService>,
+    /// The next packet's number, kept while the phone has audio switched off.
+    seq: Arc<AtomicU32>,
 }
 
 impl AudioManager {
     pub fn new(ctx: &ServiceCtx) -> Self {
-        Self { ctx: ctx.clone(), enabled: 0, out: None }
+        Self { ctx: ctx.clone(), enabled: 0, out: None, seq: Arc::default() }
     }
 
     fn apply(&mut self) {
         let want = self.ctx.settings.audio_out && self.enabled & SERVICE_AUDIO_OUT != 0;
         if want && self.out.is_none() {
-            match AudioOutService::start(&self.ctx) {
+            match AudioOutService::start(&self.ctx, self.seq.clone()) {
                 Ok(s) => self.out = Some(s),
                 Err(e) => log::warn!("audio out unavailable: {e}"),
             }
@@ -94,16 +96,16 @@ impl Drop for AudioOutService {
 }
 
 impl AudioOutService {
-    pub fn start(ctx: &ServiceCtx) -> Result<Self, String> {
+    pub fn start(ctx: &ServiceCtx, seq: Arc<AtomicU32>) -> Result<Self, String> {
         if ctx.settings.delay_host_audio {
             log::warn!("audio out: delaying the laptop's speakers is not available on Windows");
         }
-        Self::start_with(&ctx.device_id, ctx.out.clone(), Arc::new(AtomicBool::new(true)))
+        Self::start_with(&ctx.device_id, ctx.out.clone(), Arc::new(AtomicBool::new(true)), seq)
     }
 
-    pub fn start_with(device_id: &str, out: ServiceOut, flowing: Arc<AtomicBool>) -> Result<Self, String> {
+    pub fn start_with(device_id: &str, out: ServiceOut, flowing: Arc<AtomicBool>, seq: Arc<AtomicU32>) -> Result<Self, String> {
         let mut chunker = FrameChunker::new(2);
-        let mut sender = OpusSender::new(2)?;
+        let mut sender = OpusSender::new(2)?.continuing_at(seq.load(Ordering::Relaxed));
         let mut gate = SilenceGate::default();
         let hub_out = out.clone();
         let loopback = Loopback::start(Box::new(move |pcm, end_us| {
@@ -121,6 +123,7 @@ impl AudioOutService {
                 match sender.encode(&frame, pts) {
                     // The session is gone: drop the audio, the service is about to be dropped.
                     Ok(p) => {
+                        seq.store(sender.next_seq(), Ordering::Relaxed);
                         let _ = out.send(Message::AudioFrame(p));
                     }
                     Err(e) => log::warn!("opus encode failed: {e}"),
@@ -166,7 +169,7 @@ mod live_tests {
     fn live_loopback_captures_what_plays() {
         let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
         let (bulk_tx, _bulk_rx) = mpsc::channel(4);
-        let svc = AudioOutService::start_with("live-test", ServiceOut::new(ctrl_tx, bulk_tx), Arc::new(AtomicBool::new(true))).expect("loopback");
+        let svc = AudioOutService::start_with("live-test", ServiceOut::new(ctrl_tx, bulk_tx), Arc::new(AtomicBool::new(true)), Arc::default()).expect("loopback");
         let end = Instant::now() + Duration::from_secs(2);
         let mut rx = OpusReceiver::new();
         let (mut frames, mut peak, mut last_seq) = (0u32, 0f32, None);

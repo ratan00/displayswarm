@@ -94,6 +94,26 @@ pub fn wired_qp() -> u32 {
 /// so a burst of full-screen motion cannot outrun a USB 2 link.
 pub const WIRED_MAX_KBPS: u32 = 120_000;
 
+/// Whether an encoder is worth trying, from how its first try in this process
+/// went. NVENC is also tried on NVIDIA chips that have none (MX series), and
+/// that takes up to seconds every time. One that worked before is always tried:
+/// it may only be out of sessions for now.
+#[derive(Default)]
+struct FirstTry(std::sync::OnceLock<bool>);
+
+impl FirstTry {
+    fn run<T>(&self, open: impl FnOnce() -> Result<T, BoxError>) -> Result<T, BoxError> {
+        if self.0.get() == Some(&false) {
+            return Err("not available on this computer".into());
+        }
+        let r = open();
+        let _ = self.0.set(r.is_ok());
+        r
+    }
+}
+
+static NVENC: FirstTry = FirstTry(std::sync::OnceLock::new());
+
 /// `qp`: constant quality at that QP (wired links) instead of CBR at `kbps`.
 pub(crate) fn open_backend(
     b: Backend,
@@ -103,6 +123,13 @@ pub(crate) fn open_backend(
     kbps: u32,
     qp: Option<u32>,
 ) -> Result<Box<dyn VideoEncoder>, BoxError> {
+    match b {
+        Backend::Ffmpeg("h264_nvenc") => NVENC.run(|| open_backend_now(b, w, h, fps, kbps, qp)),
+        _ => open_backend_now(b, w, h, fps, kbps, qp),
+    }
+}
+
+fn open_backend_now(b: Backend, w: u32, h: u32, fps: u32, kbps: u32, qp: Option<u32>) -> Result<Box<dyn VideoEncoder>, BoxError> {
     #[cfg(feature = "encoders")]
     return Ok(match b {
         Backend::Ffmpeg(name) => Box::new(ffmpeg::FfmpegEncoder::try_new(name, w, h, fps, kbps, qp)?),
@@ -277,6 +304,23 @@ pub fn create_encoder(width: u32, height: u32, fps: u32, bitrate_kbps: u32, qp: 
 #[cfg(test)]
 mod probe_tests {
     use super::*;
+
+    #[test]
+    fn an_encoder_that_never_worked_is_not_tried_again() {
+        let calls = std::cell::Cell::new(0);
+        let attempt = |t: &FirstTry, ok: bool| {
+            t.run(|| {
+                calls.set(calls.get() + 1);
+                if ok { Ok(()) } else { Err(BoxError::from("no")) }
+            })
+        };
+        let absent = FirstTry::default();
+        assert!(attempt(&absent, false).is_err() && attempt(&absent, true).is_err());
+        assert_eq!(calls.get(), 1);
+        let present = FirstTry::default();
+        assert!(attempt(&present, true).is_ok() && attempt(&present, false).is_err());
+        assert!(attempt(&present, true).is_ok(), "a passing failure is not held against it");
+    }
 
     const CHAIN: [Backend; 3] = [Backend::Ffmpeg("h264_vaapi"), Backend::Ffmpeg("h264_nvenc"), Backend::X264];
 

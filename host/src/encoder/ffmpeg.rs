@@ -191,25 +191,160 @@ impl Drop for Inner {
 /// long enough for the phone to read the stall as congestion and ask for yet
 /// another bitrate, so the stream never recovers. Some drivers refuse the
 /// reset (UHD 620, low-power mode: EINVAL on the next frame, whichever rate
-/// fields change); the encoder then reinitialises instead, rate-limited by
-/// [`FfmpegEncoder::reinit_after`].
-fn has_live_bitrate(codec: &str) -> bool {
-    codec == "h264_qsv" && !LIVE_BITRATE_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
+/// fields change), and the refusal costs a full reinit with the stream stopped.
+/// So low-power sessions are not asked: they get a [`Replacement`].
+fn has_live_bitrate(codec: &str, low_power: bool) -> bool {
+    codec == "h264_qsv" && !low_power && !LIVE_BITRATE_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A Quick Sync device on the Intel GPU. Without one FFmpeg goes through every
+/// GPU to find it, which on a laptop wakes the discrete one up.
+#[cfg(target_os = "windows")]
+fn intel_qsv_device() -> Result<*mut AVBufferRef, BoxError> {
+    // Safety: plain libavutil calls; what was created is released on failure.
+    unsafe {
+        let mut opts: *mut AVDictionary = ptr::null_mut();
+        av_dict_set(&mut opts, c"vendor_id".as_ptr(), c"0x8086".as_ptr(), 0);
+        let mut d3d: *mut AVBufferRef = ptr::null_mut();
+        let r = av_hwdevice_ctx_create(&mut d3d, AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA, ptr::null(), opts, 0);
+        av_dict_free(&mut opts);
+        check(r, "open the Intel GPU")?;
+        let mut qsv: *mut AVBufferRef = ptr::null_mut();
+        let r = av_hwdevice_ctx_create_derived(&mut qsv, AVHWDeviceType::AV_HWDEVICE_TYPE_QSV, d3d, 0);
+        av_buffer_unref(&mut d3d); // the derived device keeps its own reference
+        check(r, "derive a Quick Sync device")?;
+        Ok(qsv)
+    }
+}
+
+/// Whether opening this encoder takes long enough (seconds) to be done beside
+/// the running one. The others open quickly, and Media Foundation ties its
+/// objects to the thread that opened them.
+fn opens_in_background(codec: &str) -> bool {
+    codec == "h264_qsv"
+}
+
+/// The rate-control buffer in bits: [`VBV_FRAMES`] frames. Quick Sync also takes
+/// it as the size of the largest frame and cuts off what does not fit, which
+/// leaves the lower part of a keyframe green (seen at 2500 kbps and 90 fps:
+/// 7 kB). So there it always has room for a coarse whole picture.
+fn vbv_bits(cfg: &Config, bitrate: i64) -> i32 {
+    let frames = (bitrate * VBV_FRAMES as i64 / cfg.fps.max(1) as i64).max(1);
+    let whole_picture = if cfg.codec == "h264_qsv" { cfg.width as i64 * cfg.height as i64 / 4 } else { 0 };
+    frames.max(whole_picture).min(i32::MAX as i64) as i32
+}
+
+/// Keyframes come from [`IdrScheduler`], not from the encoder. Quick Sync keeps
+/// this in 16 bits: 1 << 20 became 0, its default of 256 frames, and those
+/// keyframes kept pushing back the ones a bitrate increase waits for.
+fn gop_size(codec: &str) -> i32 {
+    if codec == "h264_qsv" { u16::MAX as i32 } else { 1 << 20 }
+}
+
+/// An owned context on its way between threads.
+struct SendInner(Inner);
+
+// Safety: a libavcodec context may be used from any thread, one at a time, and
+// the pointers in `Inner` are owned by it alone.
+unsafe impl Send for SendInner {}
+
+/// A context at another bitrate, opened on its own thread while the current one
+/// keeps encoding.
+struct Replacement {
+    cfg: Config,
+    started: std::time::Instant,
+    opened: std::sync::mpsc::Receiver<Result<SendInner, String>>,
+    ready: Option<SendInner>,
+}
+
+impl Replacement {
+    fn start(cfg: Config) -> std::io::Result<Self> {
+        let (tx, opened) = std::sync::mpsc::channel();
+        let open = cfg.clone();
+        std::thread::Builder::new().name("displayswarm-encoder-open".into()).spawn(move || {
+            // Nobody waiting any more: the unsent context is closed here.
+            let _ = tx.send(Inner::open(&open).map(SendInner).map_err(|e| e.to_string()));
+        })?;
+        Ok(Replacement { cfg, started: std::time::Instant::now(), opened, ready: None })
+    }
+}
+
+/// Closing a Quick Sync session can be slow as well.
+fn close_in_background(old: SendInner) {
+    // On failure the closure, and the context in it, is dropped right here.
+    let _ = std::thread::Builder::new().name("displayswarm-encoder-close".into()).spawn(move || {
+        let old = old; // the whole wrapper, not just its (not Send) field
+        drop(old);
+    });
+}
+
+/// Whether switching from `current` to a context opened at `ready` kbps still
+/// helps, now that `wanted` is the latest request: the same direction, and
+/// never more than was asked for.
+fn still_useful(current: u32, ready: u32, wanted: Option<u32>) -> bool {
+    match wanted {
+        Some(w) if w < current => ready < current,
+        Some(w) => ready > current && ready <= w,
+        None => false,
+    }
 }
 
 /// The driver refused a live change once: later encoders (a rotation, the
 /// next session) reinitialise straight away instead of paying for another try.
 static LIVE_BITRATE_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Low-power Quick Sync opened once in this process, so this GPU has it.
+static QSV_LOW_POWER_WORKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Opens again after a failed low-power open, on a GPU known to have it.
+const LOW_POWER_RETRIES: u32 = 3;
+const LOW_POWER_RETRY_GAP: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Calls `open` until it succeeds, at most `retries` times more than once.
+fn open_retrying<T>(
+    retries: u32,
+    gap: std::time::Duration,
+    mut open: impl FnMut() -> Result<T, BoxError>,
+) -> Result<T, BoxError> {
+    let mut left = retries;
+    loop {
+        match open() {
+            Err(e) if left > 0 => {
+                log::info!("Low-power encoder not available right now ({e}); trying again");
+                left -= 1;
+                std::thread::sleep(gap);
+            }
+            r => return r,
+        }
+    }
+}
+
 impl Inner {
     fn open(cfg: &Config) -> Result<Self, BoxError> {
         Self::open_with(cfg, None)
     }
 
+    /// [`Inner::open`], but a low-power Quick Sync open that worked before is
+    /// retried: it can fail for a moment while the display layout changes, and
+    /// the full encoder used instead makes the desktop stutter for as long as
+    /// the session lasts.
+    fn open_first(cfg: &Config) -> Result<Self, BoxError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if cfg.codec != "h264_qsv" || !cfg.low_power {
+            return Self::open(cfg);
+        }
+        let retries = if QSV_LOW_POWER_WORKS.load(Relaxed) { LOW_POWER_RETRIES } else { 0 };
+        let opened = open_retrying(retries, LOW_POWER_RETRY_GAP, || Self::open(cfg));
+        match &opened {
+            Ok(_) => QSV_LOW_POWER_WORKS.store(true, Relaxed),
+            Err(e) => log::warn!("h264_qsv: no low-power encoder ({e}); the full one can make the desktop stutter"),
+        }
+        opened
+    }
+
     /// The same rate fields as [`Inner::open_with`]'s bitrate branch, on the
     /// open context. Only for [`has_live_bitrate`] encoders.
     fn set_live_bitrate(&mut self, cfg: &Config, kbps: u32) {
-        let fps = cfg.fps.max(1) as i64;
         let bitrate = kbps as i64 * 1000;
         // Safety: `ctx` is the live, opened context we own.
         unsafe {
@@ -217,7 +352,7 @@ impl Inner {
             c.bit_rate = bitrate;
             c.rc_max_rate = bitrate;
             c.rc_min_rate = bitrate;
-            c.rc_buffer_size = ((bitrate * VBV_FRAMES as i64) / fps).max(1) as i32;
+            c.rc_buffer_size = vbv_bits(cfg, bitrate);
         }
     }
 
@@ -251,7 +386,7 @@ impl Inner {
             c.time_base = AVRational { num: 1, den: 1_000_000 }; // frame pts are microseconds
             c.framerate = AVRational { num: fps, den: 1 };
             // We schedule IDRs ourselves via pict_type; never let the encoder add its own.
-            c.gop_size = 1 << 20;
+            c.gop_size = gop_size(cfg.codec);
             c.max_b_frames = 0;
             match cfg.qp {
                 // Constant quality: no bitrate target for the rate control to
@@ -273,7 +408,7 @@ impl Inner {
                     c.bit_rate = bitrate;
                     c.rc_max_rate = bitrate;
                     c.rc_min_rate = bitrate; // CBR for encoders that key off min/max
-                    c.rc_buffer_size = ((bitrate * VBV_FRAMES as i64) / fps as i64).max(1) as i32;
+                    c.rc_buffer_size = vbv_bits(cfg, bitrate);
                 }
             }
             c.profile = 100; // High
@@ -332,6 +467,16 @@ impl Inner {
                     c.pix_fmt = AVPixelFormat::AV_PIX_FMT_QSV;
                 } else {
                     c.pix_fmt = AVPixelFormat::AV_PIX_FMT_NV12;
+                    if cfg.codec == "h264_qsv" {
+                        match intel_qsv_device() {
+                            Ok(dev) => {
+                                this.hw_device = dev;
+                                c.hw_device_ctx = av_buffer_ref(dev);
+                            }
+                            // It then looks for the GPU itself, which is slower.
+                            Err(e) => log::debug!("h264_qsv: no Direct3D device on the Intel GPU ({e})"),
+                        }
+                    }
                 }
                 #[cfg(not(target_os = "windows"))]
                 {
@@ -477,6 +622,8 @@ pub struct FfmpegEncoder {
     /// the stream, the phone reads the stall as congestion and asks for
     /// another bitrate, and back-to-back reinits never let it recover.
     reinit_after: Option<std::time::Instant>,
+    /// The next context of an encoder that is slow to open (Quick Sync).
+    replacement: Option<Replacement>,
     /// Zero-copy importer for DMA-BUF frames, built on the first one.
     #[cfg(target_os = "linux")]
     zc: Option<super::zerocopy::VaapiImport>,
@@ -552,7 +699,7 @@ impl FfmpegEncoder {
                     continue;
                 }
                 let cfg = Config { codec, width, height, fps, bitrate_kbps, device: device.clone(), low_power, qp };
-                match Inner::open(&cfg) {
+                match Inner::open_first(&cfg) {
                     Ok(inner) => {
                         unsafe { av_log_set_level(AV_LOG_ERROR as c_int) };
                         let rate = match qp {
@@ -589,9 +736,10 @@ impl FfmpegEncoder {
                             idr: IdrScheduler::new(),
                             last_pts: -1,
                             pending_bitrate: None,
-                            live_bitrate: has_live_bitrate(codec),
+                            live_bitrate: has_live_bitrate(codec, low_power),
                             live_check: false,
                             reinit_after: None,
+                            replacement: None,
                             #[cfg(target_os = "linux")]
                             zc: None,
                             inner_gen: 0,
@@ -624,6 +772,76 @@ fn render_node(device: &Option<String>) -> String {
 }
 
 impl FfmpegEncoder {
+    /// Applies bitrate changes and says whether this frame has to be an IDR.
+    fn prepare_frame(&mut self, timestamp_us: u64) -> bool {
+        if opens_in_background(self.cfg.codec) && !self.live_bitrate {
+            self.advance_replacement(timestamp_us);
+            return self.idr.is_due(timestamp_us);
+        }
+        let want_idr = self.idr.is_due(timestamp_us);
+        self.apply_pending_bitrate(want_idr);
+        want_idr
+    }
+
+    /// Opens a context for the latest bitrate request beside the current one and
+    /// switches to it on an IDR. Never waits for the driver.
+    fn advance_replacement(&mut self, timestamp_us: u64) {
+        use std::sync::mpsc::TryRecvError;
+        let Some(mut r) = self.replacement.take() else {
+            let waiting = self.reinit_after.is_some_and(|t| std::time::Instant::now() < t);
+            if let Some(kbps) = self.pending_bitrate.filter(|_| !waiting) {
+                match Replacement::start(Config { bitrate_kbps: kbps, ..self.cfg.clone() }) {
+                    Ok(r) => self.replacement = Some(r),
+                    Err(e) => self.replacement_failed(kbps, &e.to_string()),
+                }
+            }
+            return;
+        };
+        if r.ready.is_none() {
+            match r.opened.try_recv() {
+                Ok(Ok(inner)) => r.ready = Some(inner),
+                Ok(Err(e)) => return self.replacement_failed(r.cfg.bitrate_kbps, &e),
+                Err(TryRecvError::Disconnected) => return self.replacement_failed(r.cfg.bitrate_kbps, "the opening thread died"),
+                Err(TryRecvError::Empty) => {
+                    self.replacement = Some(r);
+                    return;
+                }
+            }
+        }
+        let (current, kbps) = (self.cfg.bitrate_kbps, r.cfg.bitrate_kbps);
+        if !still_useful(current, kbps, self.pending_bitrate) {
+            r.ready.take().map(close_in_background);
+            return;
+        }
+        // A decrease is relief for a congested link and gets its own IDR; an
+        // increase rides the next one the stream has anyway.
+        if kbps < current {
+            self.idr.request();
+        }
+        if !self.idr.is_due(timestamp_us) {
+            self.replacement = Some(r);
+            return;
+        }
+        let Some(SendInner(inner)) = r.ready.take() else { return };
+        log::info!(
+            "{}: bitrate {current} -> {kbps} kbps (new encoder, opened in the background, in use after {} ms)",
+            r.cfg.codec,
+            r.started.elapsed().as_millis()
+        );
+        close_in_background(SendInner(std::mem::replace(&mut self.inner, inner)));
+        self.cfg = r.cfg;
+        self.inner_gen += 1;
+        self.packetizer.set_config(&self.inner.extradata());
+        if self.pending_bitrate == Some(kbps) {
+            self.pending_bitrate = None;
+        }
+    }
+
+    fn replacement_failed(&mut self, kbps: u32, why: &str) {
+        log::warn!("{}: could not open an encoder at {kbps} kbps, keeping the current one: {why}", self.cfg.codec);
+        self.reinit_after = Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+    }
+
     /// A bitrate change reinitialises the context; do it only on a frame that is
     /// an IDR anyway so the stream never sees a surprise keyframe.
     fn apply_pending_bitrate(&mut self, want_idr: bool) {
@@ -696,8 +914,7 @@ impl FfmpegEncoder {
             crate::capture::set_gpu_frames(false);
             return Ok(Vec::new());
         }
-        let want_idr = self.idr.is_due(frame.timestamp_us);
-        self.apply_pending_bitrate(want_idr);
+        let want_idr = self.prepare_frame(frame.timestamp_us);
         if self.zc.as_ref().is_some_and(|z| !z.matches(g) || self.zc_gen != self.inner_gen) {
             self.zc = None;
         }
@@ -742,8 +959,7 @@ impl FfmpegEncoder {
             crate::capture::set_gpu_frames(false);
             return self.encode_gpu_on_cpu(frame, g);
         }
-        let mut want_idr = self.idr.is_due(frame.timestamp_us);
-        self.apply_pending_bitrate(want_idr);
+        let mut want_idr = self.prepare_frame(frame.timestamp_us);
         if self.wzc.as_ref().is_some_and(|z| !z.import.matches(g) || self.wzc_gen != self.inner_gen) {
             self.wzc = None;
         }
@@ -812,8 +1028,7 @@ impl VideoEncoder for FfmpegEncoder {
             return self.encode_gpu(frame, &g);
         }
         check_frame(frame, self.cfg.width, self.cfg.height)?;
-        let want_idr = self.idr.is_due(frame.timestamp_us);
-        self.apply_pending_bitrate(want_idr);
+        let want_idr = self.prepare_frame(frame.timestamp_us);
 
         convert::to_nv12(
             frame.format,
@@ -865,7 +1080,9 @@ impl VideoEncoder for FfmpegEncoder {
         // The reinit needs an IDR. A decrease is relief for a congested link and
         // cannot wait; an increase rides the next IDR the stream has anyway, so
         // it never adds a keyframe burst of its own.
-        if kbps < self.cfg.bitrate_kbps {
+        // (A context opened in the background asks for its IDR once it is ready.)
+        let background = opens_in_background(self.cfg.codec) && !self.live_bitrate;
+        if kbps < self.cfg.bitrate_kbps && !background {
             self.idr.request();
         }
         self.pending_bitrate = Some(kbps);
@@ -873,5 +1090,215 @@ impl VideoEncoder for FfmpegEncoder {
 
     fn backend_name(&self) -> String {
         self.cfg.codec.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_passing_open_failure_is_retried() {
+        let mut calls = 0;
+        let r = open_retrying(3, Duration::ZERO, || {
+            calls += 1;
+            if calls < 3 { Err("busy".into()) } else { Ok(calls) }
+        });
+        assert_eq!(r.unwrap(), 3);
+    }
+
+    #[test]
+    fn a_lasting_open_failure_is_returned_after_the_retries() {
+        for retries in [0, 3] {
+            let mut calls = 0;
+            let r = open_retrying(retries, Duration::ZERO, || -> Result<(), BoxError> {
+                calls += 1;
+                Err("unsupported".into())
+            });
+            assert!(r.is_err());
+            assert_eq!(calls, retries + 1);
+        }
+    }
+
+    #[test]
+    fn quick_sync_always_has_room_for_a_whole_keyframe() {
+        let cfg = |codec| Config { codec, width: 1600, height: 720, fps: 90, bitrate_kbps: 0, device: None, low_power: true, qp: None };
+        assert_eq!(vbv_bits(&cfg("h264_qsv"), 2_500_000), 288_000);
+        assert_eq!(vbv_bits(&cfg("h264_qsv"), 20_000_000), 20_000_000 * VBV_FRAMES as i32 / 90);
+        assert_eq!(vbv_bits(&cfg("h264_vaapi"), 2_500_000), 2_500_000 * VBV_FRAMES as i32 / 90);
+        assert!((1..=u16::MAX as i32).contains(&gop_size("h264_qsv")));
+    }
+
+    #[test]
+    fn a_replacement_is_used_only_while_it_still_helps() {
+        assert!(still_useful(20, 14, Some(14)));
+        assert!(still_useful(20, 14, Some(10)), "on the way down");
+        assert!(still_useful(20, 10, Some(14)), "low enough");
+        assert!(still_useful(10, 14, Some(20)), "on the way up");
+        assert!(!still_useful(10, 20, Some(14)), "more than asked for");
+        assert!(!still_useful(10, 20, Some(5)), "the link got worse");
+        assert!(!still_useful(20, 14, Some(25)), "the link recovered");
+        assert!(!still_useful(20, 14, None), "back to the current rate");
+    }
+
+    /// Frames must keep coming while the bitrate changes. Needs Quick Sync.
+    #[test]
+    #[ignore]
+    fn bench_bitrate_change_does_not_stop_the_stream() {
+        use std::time::Instant;
+        let (w, h) = (1600u32, 720u32);
+        let mut enc = FfmpegEncoder::try_new("h264_qsv", w, h, 60, 20_000, None).expect("h264_qsv");
+        let mut data = vec![0u8; (w * h * 4) as usize];
+        let start = Instant::now();
+        let (mut worst, mut keys, mut n) = (Duration::ZERO, 0, 0u32);
+        for (i, kbps) in [14_000u32, 9_000, 16_000].into_iter().enumerate() {
+            enc.set_bitrate(kbps);
+            let asked = Instant::now();
+            while enc.cfg.bitrate_kbps != kbps {
+                assert!(asked.elapsed() < Duration::from_secs(20), "the change to {kbps} never came");
+                if i == 2 && enc.replacement.as_ref().is_some_and(|r| r.started.elapsed() > Duration::from_secs(8)) {
+                    enc.request_keyframe(); // an increase waits for one
+                }
+                n += 1;
+                data.iter_mut().step_by(97).for_each(|b| *b = b.wrapping_add(n as u8));
+                let frame = Frame { width: w, height: h, format: crate::capture::PixelFormat::Bgra, data: data.clone(), timestamp_us: start.elapsed().as_micros() as u64, gpu: None };
+                let t = Instant::now();
+                keys += enc.encode(&frame).expect("encode").iter().filter(|p| p.frame_type == crate::protocol::FRAME_TYPE_KEY).count();
+                worst = worst.max(t.elapsed());
+                std::thread::sleep(Duration::from_millis(16).saturating_sub(t.elapsed()));
+            }
+            println!("-> {kbps} kbps after {} ms; {n} frames so far, slowest {} ms, {keys} key packets", asked.elapsed().as_millis(), worst.as_millis());
+        }
+        assert!(worst < Duration::from_millis(250), "a frame took {worst:?}");
+    }
+
+    /// How long the hardware encoders take to open and to close.
+    #[test]
+    #[ignore]
+    fn bench_encoder_open_times() {
+        for round in 0..6 {
+            // The first rounds without NVIDIA's libraries in the process.
+            for codec in ["h264_nvenc", "h264_qsv"].into_iter().skip((round < 3) as usize) {
+                let cfg = Config { codec, width: 2000, height: 1200, fps: 90, bitrate_kbps: 20_000, device: None, low_power: true, qp: None };
+                let t = std::time::Instant::now();
+                let opened = Inner::open(&cfg);
+                let open_ms = t.elapsed().as_millis();
+                let ok = opened.is_ok();
+                let t = std::time::Instant::now();
+                drop(opened);
+                println!("round {round} {codec}: open {open_ms} ms (ok: {ok}), close {} ms", t.elapsed().as_millis());
+            }
+        }
+    }
+
+    /// Writes the stream across bitrate changes to `DISPLAYSWARM_DUMP_OUT`, fed with
+    /// the NV12 picture in `DISPLAYSWARM_DUMP_IN` (1600x720), to be looked at.
+    #[test]
+    #[ignore]
+    fn dump_stream_across_bitrate_changes() {
+        let (w, h) = (1600usize, 720usize);
+        let picture = std::fs::read(std::env::var("DISPLAYSWARM_DUMP_IN").unwrap()).unwrap();
+        assert_eq!(picture.len(), w * h * 3 / 2);
+        let mut enc = FfmpegEncoder::try_new("h264_qsv", w as u32, h as u32, 90, 20_000, None).expect("h264_qsv");
+        let start = std::time::Instant::now();
+        let mut out = Vec::new();
+        let mut n = 0usize;
+        for kbps in [20_000u32, 2_500, 12_500] {
+            if kbps != enc.cfg.bitrate_kbps {
+                enc.set_bitrate(kbps);
+            }
+            let mut after = 0;
+            while after < 60 {
+                assert!(start.elapsed() < Duration::from_secs(50));
+                n += 1;
+                // Rolls sideways, so every frame has something new everywhere.
+                let mut data = picture.clone();
+                for row in data.chunks_exact_mut(w) {
+                    row.rotate_left(n * 4 % w);
+                }
+                if enc.cfg.bitrate_kbps == kbps {
+                    after += 1;
+                }
+                let frame = Frame { width: w as u32, height: h as u32, format: crate::capture::PixelFormat::Nv12, data, timestamp_us: start.elapsed().as_micros() as u64, gpu: None };
+                for p in enc.encode(&frame).unwrap() {
+                    if p.frame_type != crate::protocol::FRAME_TYPE_DELTA {
+                        println!("frame {n} at {} kbps: type {}, {} bytes, starts {:02x?}", enc.cfg.bitrate_kbps, p.frame_type, p.data.len(), &p.data[..p.data.len().min(48)]);
+                    }
+                    out.extend_from_slice(&p.data);
+                }
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            println!("{kbps} kbps until frame {n}");
+        }
+        std::fs::write(std::env::var("DISPLAYSWARM_DUMP_OUT").unwrap(), out).unwrap();
+    }
+
+    /// What each Quick Sync mode does to the desktop: the compositor's frame
+    /// rate while encoding 2000x1200 at 60 fps. Needs the hardware and a screen.
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore]
+    fn bench_desktop_smoothness_by_qsv_mode() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Instant;
+        #[link(name = "dwmapi")]
+        extern "system" {
+            fn DwmFlush() -> i32;
+        }
+        let (w, h) = (2000u32, 1200u32);
+        let len = nv12_len(w as usize, h as usize);
+        // Noise that moves, so there is real motion to search for.
+        let mut seed = 1u32;
+        let noise: Vec<u8> = (0..len + 4096)
+            .map(|i| {
+                if i % 8 == 0 {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                }
+                (seed >> 24) as u8
+            })
+            .collect();
+        for low_power in [true, false, true, false] {
+            let cfg = Config { codec: "h264_qsv", width: w, height: h, fps: 90, bitrate_kbps: 20_000, device: None, low_power, qp: Some(16) };
+            let mut enc = match Inner::open(&cfg) {
+                Ok(e) => e,
+                Err(e) => {
+                    println!("low_power {low_power}: does not open: {e}");
+                    continue;
+                }
+            };
+            let run = Arc::new(AtomicBool::new(true));
+            let watch = {
+                let run = run.clone();
+                std::thread::spawn(move || {
+                    let (start, mut last, mut gaps) = (Instant::now(), Instant::now(), Vec::new());
+                    while run.load(Ordering::Relaxed) {
+                        unsafe { DwmFlush() };
+                        gaps.push(last.elapsed().as_secs_f64() * 1000.0);
+                        last = Instant::now();
+                    }
+                    gaps.sort_by(f64::total_cmp);
+                    (gaps.len() as f64 / start.elapsed().as_secs_f64(), gaps[gaps.len() * 95 / 100], *gaps.last().unwrap())
+                })
+            };
+            let (start, mut n, mut busy) = (Instant::now(), 0u32, Duration::ZERO);
+            while start.elapsed() < Duration::from_secs(8) {
+                let off = (n as usize * 6) % 4096;
+                let mut nv12 = noise[off..off + len].to_vec();
+                let t = Instant::now();
+                enc.encode(&cfg, &mut nv12, n as i64, n == 0).unwrap();
+                busy += t.elapsed();
+                n += 1;
+                std::thread::sleep((start + Duration::from_micros(16_667) * n).saturating_duration_since(Instant::now()));
+            }
+            run.store(false, Ordering::Relaxed);
+            let (fps, p95, worst) = watch.join().unwrap();
+            println!(
+                "low_power {low_power}: desktop {fps:.1} fps, 95% {p95:.0} ms, worst {worst:.0} ms | encoded {:.0} fps, {:.1} ms each",
+                n as f64 / start.elapsed().as_secs_f64(),
+                busy.as_secs_f64() * 1000.0 / n as f64
+            );
+        }
     }
 }

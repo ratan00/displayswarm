@@ -146,6 +146,17 @@ impl WgcSource {
         })
     }
 
+    /// Takes the queued frames without looking at them (for the bench).
+    #[cfg(test)]
+    pub fn discard_frames(&mut self, timeout: Duration) -> bool {
+        let _ = self.wake_rx.recv_timeout(timeout);
+        let mut any = false;
+        while self.pool.TryGetNextFrame().is_ok() {
+            any = true;
+        }
+        any
+    }
+
     pub fn readback_stats(&self) -> Arc<ReadbackStats> {
         self.readback.clone()
     }

@@ -210,6 +210,61 @@ fn set_devmode(gdi_name: &str, dm: &DEVMODEW) -> Result<(), String> {
     Ok(())
 }
 
+/// Extends the desktop onto the target that `wanted` picks.
+fn attach_path(wanted: impl Fn(&DISPLAYCONFIG_PATH_INFO) -> bool) -> Result<(), String> {
+    let (paths, modes) = query_config().ok_or("QueryDisplayConfig failed")?;
+    let mut active: Vec<DISPLAYCONFIG_PATH_INFO> =
+        paths.iter().filter(|p| p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0).copied().collect();
+    // A path to our target from a source nothing else on that adapter uses.
+    let candidate = paths.iter().find(|p| {
+        wanted(p)
+            && !active
+                .iter()
+                .any(|a| same_luid(a.sourceInfo.adapterId, p.sourceInfo.adapterId) && a.sourceInfo.id == p.sourceInfo.id)
+    });
+    let mut path = *candidate.ok_or("no free display source for the new monitor")?;
+    path.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+    path.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+    path.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+    active.push(path);
+    let rc = unsafe {
+        SetDisplayConfig(
+            Some(&active),
+            Some(&modes),
+            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(format!("SetDisplayConfig returned {rc}"))
+    }
+}
+
+/// Extends the desktop onto one target of the adapter `adapter`.
+pub(super) fn attach_monitor(adapter: LUID, target_id: u32) -> Result<(), String> {
+    attach_path(|p| p.targetInfo.id == target_id && same_luid(p.targetInfo.adapterId, adapter))
+}
+
+/// The GDI name and rectangle of a target that is part of the desktop.
+pub(super) fn monitor_place(adapter: LUID, target_id: u32) -> Option<(String, OutputRegion)> {
+    let (paths, modes) = query_config()?;
+    let p = paths.iter().find(|p| {
+        p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0 && p.targetInfo.id == target_id && same_luid(p.targetInfo.adapterId, adapter)
+    })?;
+    Some((source_gdi_name(p.sourceInfo.adapterId, p.sourceInfo.id)?, source_region(p, &modes)?))
+}
+
+/// The rectangle of an active path's source.
+fn source_region(p: &DISPLAYCONFIG_PATH_INFO, modes: &[DISPLAYCONFIG_MODE_INFO]) -> Option<OutputRegion> {
+    let idx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx };
+    let m = modes
+        .get(idx as usize)
+        .filter(|m| idx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID && m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)?;
+    let s = unsafe { m.Anonymous.sourceMode };
+    Some(OutputRegion { x: s.position.x, y: s.position.y, width: s.width, height: s.height })
+}
+
 impl VddSystem for WinVdd {
     fn driver(&self) -> Option<DriverInfo> {
         find_driver()
@@ -343,14 +398,7 @@ impl VddSystem for WinVdd {
             }
             let (gdi_name, region) = if active {
                 let name = source_gdi_name(p.sourceInfo.adapterId, p.sourceInfo.id);
-                let idx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx };
-                let region = modes
-                    .get(idx as usize)
-                    .filter(|m| idx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID && m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
-                    .map(|m| {
-                        let s = unsafe { m.Anonymous.sourceMode };
-                        OutputRegion { x: s.position.x, y: s.position.y, width: s.width, height: s.height }
-                    });
+                let region = source_region(p, &modes);
                 (name, region)
             } else {
                 (None, None)
@@ -375,34 +423,7 @@ impl VddSystem for WinVdd {
 
     fn attach(&self, target_id: u32) -> Result<(), String> {
         let instance = find_driver().map(|d| d.instance_id).ok_or("the driver is gone")?;
-        let (paths, modes) = query_config().ok_or("QueryDisplayConfig failed")?;
-        let mut active: Vec<DISPLAYCONFIG_PATH_INFO> =
-            paths.iter().filter(|p| p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0).copied().collect();
-        // A path to our target from a source nothing else on that adapter uses.
-        let candidate = paths.iter().find(|p| {
-            p.targetInfo.id == target_id
-                && adapter_is_instance(&adapter_path(p.targetInfo.adapterId), &instance)
-                && !active
-                    .iter()
-                    .any(|a| same_luid(a.sourceInfo.adapterId, p.sourceInfo.adapterId) && a.sourceInfo.id == p.sourceInfo.id)
-        });
-        let mut path = *candidate.ok_or("no free display source for the new monitor")?;
-        path.flags |= DISPLAYCONFIG_PATH_ACTIVE;
-        path.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-        path.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-        active.push(path);
-        let rc = unsafe {
-            SetDisplayConfig(
-                Some(&active),
-                Some(&modes),
-                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE,
-            )
-        };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(format!("SetDisplayConfig returned {rc}"))
-        }
+        attach_path(|p| p.targetInfo.id == target_id && adapter_is_instance(&adapter_path(p.targetInfo.adapterId), &instance))
     }
 
     fn set_mode(&self, gdi_name: &str, mode: Mode, position: Option<(i32, i32)>) -> Result<(), String> {

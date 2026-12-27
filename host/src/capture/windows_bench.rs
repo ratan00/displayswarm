@@ -220,3 +220,95 @@ fn capture_to_encode_cpu_vs_zero_copy() {
         run("zero-copy (D3D11 video processor -> QSV)", true, secs, w, h, fps);
     }
 }
+
+/// The compositor's frame rate over `secs` seconds: (fps, 95th percentile and
+/// longest gap in ms).
+fn desktop_smoothness(secs: f64) -> (f64, f64, f64) {
+    let start = Instant::now();
+    let mut last = Instant::now();
+    let mut gaps = Vec::new();
+    while start.elapsed().as_secs_f64() < secs {
+        unsafe {
+            let _ = DwmFlush();
+        }
+        gaps.push(last.elapsed().as_secs_f64() * 1000.0);
+        last = Instant::now();
+    }
+    let n = gaps.len();
+    gaps.sort_by(f64::total_cmp);
+    (n as f64 / start.elapsed().as_secs_f64(), gaps[n * 95 / 100], gaps[n - 1])
+}
+
+/// What each step of the capture path does to the desktop's own frame rate, on
+/// `BENCH_MONITOR`. Play a video on the main screen while it runs. `BENCH_ROUNDS`
+/// (default 2) rounds of 3 s per step.
+#[test]
+#[ignore = "needs a desktop session and a GPU; run by hand"]
+fn desktop_smoothness_by_step() {
+    use super::windows_dxgi::DxgiSource;
+    let want = std::env::var("BENCH_MONITOR").ok();
+    let mon = super::windows::sys::find_monitor(want.as_deref()).expect("no monitor");
+    let (w, h) = (mon.region().width as u32, mon.region().height as u32);
+    let steps = ["nothing", "session only", "take frames", "+ NV12 copy", "+ encode", "+ region", "duplication", "nothing"];
+    for round in 1..=env_u32("BENCH_ROUNDS", 2) {
+        for step in steps {
+            let run = Arc::new(AtomicBool::new(true));
+            let frames = Arc::new(AtomicU64::new(0));
+            let worker = (step != "nothing").then(|| {
+                let (run, frames, name) = (run.clone(), frames.clone(), mon.name.clone());
+                std::thread::spawn(move || {
+                    let tick = Duration::from_millis(100);
+                    if step == "duplication" {
+                        let mut src = match DxgiSource::new(&name) {
+                            Ok(s) => s,
+                            Err(e) => return println!("  duplication unavailable: {e}"),
+                        };
+                        while run.load(Ordering::Relaxed) {
+                            if matches!(src.next_raw(tick), Ok(Some(_))) {
+                                frames.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        return;
+                    }
+                    let mon = super::windows::sys::monitor_named(&name).expect("no monitor");
+                    let mut src = WgcSource::for_monitor(&mon).expect("WGC");
+                    if step == "session only" || step == "take frames" {
+                        while run.load(Ordering::Relaxed) {
+                            if step == "session only" {
+                                std::thread::sleep(tick);
+                            } else if src.discard_frames(tick) {
+                                frames.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        return;
+                    }
+                    let mut encoder = (step != "+ NV12 copy")
+                        .then(|| crate::encoder::ffmpeg::FfmpegEncoder::try_new("h264_qsv", w, h, 90, 20_000, Some(16)).expect("encoder"));
+                    let mut cap = WindowsCapturer::from_source(Box::new(src), w, h, None);
+                    while run.load(Ordering::Relaxed) {
+                        let frame = cap.next_frame(tick);
+                        if step == "+ region" {
+                            let _ = cap.output_region();
+                        }
+                        if let Ok(Some(f)) = frame {
+                            frames.fetch_add(1, Ordering::Relaxed);
+                            if let Some(e) = encoder.as_mut() {
+                                use crate::encoder::VideoEncoder;
+                                let _ = e.encode(&f).expect("encode");
+                            }
+                        }
+                    }
+                })
+            });
+            std::thread::sleep(Duration::from_millis(1800));
+            let before = frames.load(Ordering::Relaxed);
+            let (fps, p95, worst) = desktop_smoothness(3.0);
+            let got = frames.load(Ordering::Relaxed) - before;
+            run.store(false, Ordering::Relaxed);
+            if let Some(t) = worker {
+                let _ = t.join();
+            }
+            println!("round {round} {step:<13}: desktop {fps:>5.1} fps, 95% {p95:>4.0} ms, worst {worst:>4.0} ms | captured {:.0} fps", got as f64 / 3.0);
+        }
+    }
+}

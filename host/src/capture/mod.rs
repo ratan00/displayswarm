@@ -12,6 +12,8 @@ pub mod windows_probe;
 #[cfg(target_os = "windows")]
 pub mod windows_dxgi;
 #[cfg(target_os = "windows")]
+pub mod windows_idd;
+#[cfg(target_os = "windows")]
 pub mod windows_wgc;
 #[cfg(target_os = "windows")]
 pub mod windows_vp;
