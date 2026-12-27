@@ -31,7 +31,7 @@ reasoning and sources behind the finding numbers S1-S8, G1-G9 and F1-F10 used in
 - **Android platform:** AGP 9.4, Gradle 9.8, Kotlin 2.5, `compileSdk` 36, own launcher icon, update check at
   most once a day, HEVC offered only with a hardware decoder that fits. Not run on a phone since.
 - **Phone-to-phone sound:** Android playback capture, Opus over sealed UDP, key in a scanned code. Both ends
-  tested against each other over loopback; capture and playback not run on a phone.
+  tested against each other over loopback, and tried on real phones by the maintainer (2026-12-27).
 - **Sync for it:** listeners learn the sharer's clock from their probes and report their delay; the sharer sends
   the shared delay twice a second (`SoundSync.kt`). Its own music goes through the same timed output. Tested in
   simulation only: listen to two phones side by side, also with a Bluetooth speaker.
@@ -57,7 +57,7 @@ reasoning and sources behind the finding numbers S1-S8, G1-G9 and F1-F10 used in
 | # | Item | Needs |
 |---|---|---|
 | M1 | **Run the merged Windows host.** Audio comes from `windows-host`, because that code ran on hardware. The November alternative, with the phone's microphone through a virtual cable, was dropped as untested; it is in commit `7970c39` if wanted. | A Windows PC |
-| M2 | **Try it on devices:** pairing code, file transfer, rotation, a weak Wi-Fi link, two phones at once, the release APK after the toolchain update, phone-to-phone sound (also with one phone as the hotspot, the screen off, Android 14 and 15), Extend on a real Sway and Hyprland. | A phone and a tablet |
+| M2 | **Try it on devices:** pairing code, file transfer, rotation, a weak Wi-Fi link, two phones at once, the release APK after the toolchain update, phone-to-phone sound in the harder cases (one phone as the hotspot, the screen off, Android 14 and 15), Extend on a real Sway and Hyprland. | A phone and a tablet |
 | M3 | **Release 0.4.0** once M1 and M2 are in and a manual `release` run built every package. | M1, M2 |
 | N1 | **HEVC** for network sessions: `hevc_vaapi`/`nvenc`/`qsv`/`amf`, VPS/SPS/PPS handling, choice in `HelloAck`, fall back to H.264 when the encoder does not open. | A GPU with an HEVC encoder |
 | N2 | **Split `server.rs`** (4,700 lines) into accept, manager, session and pipeline. A pure move. | |

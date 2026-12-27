@@ -23,7 +23,7 @@ One app, several devices at once, over USB or Wi-Fi. Free and open source, with 
 - **Sound both ways.** PC audio on your devices, kept in sync, and on Linux the phone's microphone on the PC.
 - **Private by design.** Encrypted Wi-Fi, paired by QR code or PIN. The PC link never goes through a cloud.
 - **Everything else.** Shared clipboard, file transfer and per-device settings.
-- **Music without a PC.** Play songs, radio or your own files on one phone and up to 8 others join by scanning a code. *New: not yet tried on real phones.*
+- **Music without a PC.** Play songs, radio or your own files on one phone and up to 8 others join by scanning a code.
 
 The redesigned apps, code pairing and phone-to-phone music are newer than release 0.3.1. Until the next release, [build from source](CONTRIBUTING.md) to get them.
 
