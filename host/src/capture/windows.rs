@@ -719,7 +719,7 @@ impl WindowsCapturer {
     /// driver: an error naming what to install.
     #[cfg(target_os = "windows")]
     pub fn new_for(target: &CaptureTarget, width: u32, height: u32) -> Result<Self, BoxError> {
-        use super::{windows_dxgi::DxgiSource, windows_wgc::WgcSource};
+        use super::windows_wgc::WgcSource;
         sys::ensure_dpi_aware();
         let source: Box<dyn RawSource> = match target {
             CaptureTarget::Window => {
@@ -731,13 +731,7 @@ impl WindowsCapturer {
                 let output = output.clone();
                 let open = move || -> Result<Box<dyn RawSource>, String> {
                     let mon = sys::find_monitor(output.as_deref())?;
-                    match WgcSource::for_monitor(&mon) {
-                        Ok(s) => Ok(Box::new(s) as Box<dyn RawSource>),
-                        Err(e) => {
-                            log::warn!("Windows.Graphics.Capture unavailable for {} ({e}); using DXGI duplication", mon.name);
-                            Ok(Box::new(DxgiSource::new(&mon.name)?) as Box<dyn RawSource>)
-                        }
-                    }
+                    open_monitor(&mon)
                 };
                 let first = open()?;
                 Box::new(ResilientSource::new(first, open, TopologyWatch::new(Box::new(sys::topology))))
@@ -759,13 +753,7 @@ impl WindowsCapturer {
                         }
                         let mon = sys::monitor_named(&place.gdi_name)
                             .ok_or_else(|| format!("{} is not on the desktop", place.gdi_name))?;
-                        match WgcSource::for_monitor(&mon) {
-                            Ok(s) => Ok(Box::new(s) as Box<dyn RawSource>),
-                            Err(e) => {
-                                log::warn!("Windows.Graphics.Capture unavailable for {} ({e}); using DXGI duplication", mon.name);
-                                Ok(Box::new(DxgiSource::new(&mon.name)?) as Box<dyn RawSource>)
-                            }
-                        }
+                        open_monitor(&mon)
                     },
                 )
                 .with_topology(Box::new(sys::topology)))
@@ -773,6 +761,32 @@ impl WindowsCapturer {
         };
         log::info!("Windows capture started: {}", source.describe());
         Ok(Self::from_source(source, width, height, None))
+    }
+}
+
+/// Whether `DISPLAYSWARM_CAPTURE` asks for desktop duplication instead of
+/// Windows.Graphics.Capture. For finding out whether the capture method is what
+/// slows the desktop; windows can only be captured the usual way.
+#[cfg(any(target_os = "windows", test))]
+fn wants_duplication(var: Option<&str>) -> bool {
+    var.is_some_and(|v| v.trim().eq_ignore_ascii_case("dxgi"))
+}
+
+/// Captures one monitor: Windows.Graphics.Capture, or desktop duplication if that
+/// is unavailable or asked for.
+#[cfg(target_os = "windows")]
+fn open_monitor(mon: &sys::MonitorInfo) -> Result<Box<dyn RawSource>, String> {
+    use super::{windows_dxgi::DxgiSource, windows_wgc::WgcSource};
+    if wants_duplication(std::env::var("DISPLAYSWARM_CAPTURE").ok().as_deref()) {
+        log::info!("DISPLAYSWARM_CAPTURE=dxgi: capturing {} with desktop duplication", mon.name);
+        return Ok(Box::new(DxgiSource::new(&mon.name)?));
+    }
+    match WgcSource::for_monitor(mon) {
+        Ok(s) => Ok(Box::new(s)),
+        Err(e) => {
+            log::warn!("Windows.Graphics.Capture unavailable for {} ({e}); using DXGI duplication", mon.name);
+            Ok(Box::new(DxgiSource::new(&mon.name)?))
+        }
     }
 }
 
@@ -1008,6 +1022,12 @@ mod tests {
         assert!(!out.contains(&0xEE));
         // A short mapping yields black, not a panic.
         assert_eq!(copy_rows(&src[..10], 12, 2, 3).len(), 24);
+    }
+
+    #[test]
+    fn only_an_explicit_dxgi_picks_desktop_duplication() {
+        assert!(wants_duplication(Some("dxgi")) && wants_duplication(Some(" DXGI ")));
+        assert!(!wants_duplication(None) && !wants_duplication(Some("")) && !wants_duplication(Some("wgc")));
     }
 
     #[test]
