@@ -18,14 +18,14 @@ One app, several devices at once, over USB or Wi-Fi. Free and open source, with 
 ## Why DisplaySwarm
 
 - **More screen, instantly.** Extend or mirror your desktop, mirror one window, or make the phone your main screen.
-- **Fast.** GPU-encoded video: 60 fps at about 30 ms to the phone's screen, measured on a Windows PC with Intel Quick Sync.
+- **Fast.** GPU-encoded video: up to 60 fps at about 30 ms to the phone's screen, measured on a Windows laptop with Intel Quick Sync.
 - **Real input.** Multi-touch, gestures, and a stylus with pressure and tilt.
 - **Sound both ways.** PC audio on your devices, kept in sync, and on Linux the phone's microphone on the PC.
 - **Private by design.** Encrypted Wi-Fi, paired by QR code or PIN. The PC link never goes through a cloud.
 - **Everything else.** Shared clipboard, file transfer and per-device settings.
 - **Music without a PC.** Play songs, radio or your own files on one phone and up to 8 others join by scanning a code.
 
-The redesigned apps, code pairing and phone-to-phone music are newer than release 0.3.1. Until the next release, [build from source](CONTRIBUTING.md) to get them.
+The redesigned apps, code pairing, phone-to-phone music and the Windows app are newer than release 0.3.1. Until the next release, [build from source](CONTRIBUTING.md) to get them.
 
 ## Get started
 
@@ -41,7 +41,10 @@ The redesigned apps, code pairing and phone-to-phone music are newer than releas
 2. Open both apps. Plug in the USB cable, or click **Show pairing code** on the PC and scan it with the phone. Release 0.3.1 pairs with a PIN.
 3. Choose what the device does.
 
-**Extend on Windows** needs a virtual display driver, once: `winget install --id=VirtualDrivers.Virtual-Display-Driver -e`
+**On Windows:**
+
+- **Extend** uses DisplaySwarm's own display driver. The app offers to install it (one administrator prompt); `displayswarm-hostd --uninstall-display-driver` removes it.
+- **USB** with USB debugging off needs [UsbDk](https://github.com/daynix/UsbDk/releases) for most phones. The app says so when it is missing.
 
 ## What works where
 
@@ -49,7 +52,7 @@ The redesigned apps, code pairing and phone-to-phone music are newer than releas
 |---|---|
 | KDE Plasma 6, GNOME (Wayland) | Works. On GNOME, avoid the display-switch key while streaming: it can crash gnome-shell |
 | X11 (Cinnamon, XFCE, MATE) | Mostly works |
-| Windows 10/11 | New; streams on a real PC |
+| Windows 10/11 | New. Extend works with two devices at once on a laptop with Intel graphics |
 | Sway, Hyprland | Experimental, not yet tried with a phone |
 | COSMIC | Mirror only |
 
@@ -57,7 +60,7 @@ The redesigned apps, code pairing and phone-to-phone music are newer than releas
 
 Goals, not features yet:
 
-- **Every desktop, every GPU:** full Extend on Windows, Hyprland, Sway and COSMIC.
+- **Every desktop, every GPU:** full Extend on Hyprland, Sway and COSMIC.
 - **Sharper picture, less data:** HEVC, then AV1.
 - **A whole room in sync:** phones playing as one speaker, with no echo.
 - **The best second screen is the one already in your drawer.**

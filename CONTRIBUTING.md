@@ -10,6 +10,7 @@ Report security problems as described in [SECURITY.md](SECURITY.md), not in publ
 | `lamco-pipewire/` | PipeWire capture library the Linux host uses |
 | `client-android/` | The Android app (Kotlin, with a small C library for Opus) |
 | `protocol/` | Wire-format test vectors shared by host and app |
+| `driver/idd/` | The Windows display driver behind Extend |
 | `packaging/` | .deb, Arch, AppImage and Windows packaging, systemd unit, udev rule |
 
 `docs/IMPROVEMENT_PLAN.md` says what is being worked on.
@@ -52,6 +53,10 @@ $env:PATH = "$env:FFMPEG_DIR\bin;$env:PATH"          # so the exes find the DLLs
 cd host; cargo build --release
 cd ..; packaging\windows\package.ps1                 # the zip
 ```
+
+The zip includes the display driver in `driver/idd`. Building that needs the Windows SDK and the
+unpacked `Microsoft.Windows.WDK.x64` NuGet package, with `$env:WDK_DIR` pointing at it; without them,
+pass `-NoDriver` to `package.ps1`.
 
 ### Linux packages
 
