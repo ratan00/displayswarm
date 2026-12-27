@@ -49,7 +49,7 @@ The redesigned apps, code pairing and phone-to-phone music are newer than releas
 |---|---|
 | KDE Plasma 6, GNOME (Wayland) | Works. On GNOME, avoid the display-switch key while streaming: it can crash gnome-shell |
 | X11 (Cinnamon, XFCE, MATE) | Mostly works |
-| Windows 10/11 | New; streams on a real PC, lightly tested |
+| Windows 10/11 | New; streams on a real PC |
 | Sway, Hyprland | Experimental, not yet tried with a phone |
 | COSMIC | Mirror only |
 
