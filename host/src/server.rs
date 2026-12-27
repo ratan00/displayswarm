@@ -1846,11 +1846,13 @@ struct FrameSlot {
     ready: Condvar,
     /// Frames a newer one replaced before the encoder took them.
     replaced: AtomicU64,
+    /// Whether the encoder wants the next frames left on the GPU.
+    gpu_frames: AtomicBool,
 }
 
 impl FrameSlot {
     fn new() -> Self {
-        Self { frame: Mutex::new(None), ready: Condvar::new(), replaced: AtomicU64::new(0) }
+        Self { frame: Mutex::new(None), ready: Condvar::new(), replaced: AtomicU64::new(0), gpu_frames: AtomicBool::new(false) }
     }
 
     fn put(&self, frame: Frame) {
@@ -1921,6 +1923,7 @@ fn capture_loop(
             continue;
         }
 
+        capturer.set_gpu_frames(slot.gpu_frames.load(Ordering::Relaxed));
         let result = capturer.next_frame(Duration::from_millis(100));
 
         // Publish lifecycle changes for the monitor (permission dialog etc.).
@@ -2019,10 +2022,12 @@ fn encoder_loop(
             Ok(p) => p,
             Err(e) => {
                 log::warn!("Frame encode failed: {:?}", e);
+                slot.gpu_frames.store(encoder.takes_gpu_frames(), Ordering::Relaxed);
                 std::thread::sleep(Duration::from_millis(16));
                 continue;
             }
         };
+        slot.gpu_frames.store(encoder.takes_gpu_frames(), Ordering::Relaxed);
         let elapsed = started.elapsed();
         shared.enc_us_sum.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
         shared.enc_count.fetch_add(1, Ordering::Relaxed);
@@ -3111,6 +3116,7 @@ fn start_pipeline(
     let encoder_name = encoder.backend_name();
     let capture_state = Arc::new(Mutex::new(capturer.state()));
     let slot = Arc::new(FrameSlot::new());
+    slot.gpu_frames.store(encoder.takes_gpu_frames(), Ordering::Relaxed);
     let run = Arc::new(AtomicBool::new(true));
 
     let capture_thread = {

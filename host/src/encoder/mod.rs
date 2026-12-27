@@ -38,6 +38,12 @@ pub trait VideoEncoder: Send {
         let _ = kbps;
     }
 
+    /// Whether it wants pictures as GPU textures ([`crate::capture::GpuFrame`]).
+    /// Turns false for good when that fails.
+    fn takes_gpu_frames(&self) -> bool {
+        false
+    }
+
     /// Short name of the active backend, e.g. "h264_vaapi" or "x264", for logs and UI.
     fn backend_name(&self) -> String {
         "unknown".into()
@@ -254,6 +260,10 @@ impl VideoEncoder for AutoEncoder {
     fn set_bitrate(&mut self, kbps: u32) {
         self.bitrate_kbps = kbps;
         self.cur.set_bitrate(kbps);
+    }
+
+    fn takes_gpu_frames(&self) -> bool {
+        self.cur.takes_gpu_frames()
     }
 
     fn backend_name(&self) -> String {

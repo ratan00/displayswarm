@@ -637,6 +637,10 @@ pub struct FfmpegEncoder {
     /// Bumped with `inner_gen`; `wzc` follows the config it was opened with.
     #[cfg(target_os = "windows")]
     wzc_gen: u64,
+    /// GPU frames are wanted. Only at constant quality (USB): a bitrate change
+    /// would reopen the zero-copy encoder and freeze the picture meanwhile.
+    #[cfg(target_os = "windows")]
+    gpu_frames: bool,
     /// For the CPU copy of a GPU frame when zero-copy fails mid-stream.
     #[cfg(target_os = "windows")]
     scaler: crate::capture::scale::Scaler,
@@ -726,7 +730,7 @@ impl FfmpegEncoder {
                             crate::capture::set_encoder_vendor(0x8086);
                             let wanted = std::env::var("DISPLAYSWARM_ZEROCOPY").map(|v| v == "1").unwrap_or(false);
                             crate::capture::set_gpu_frames(wanted);
-                            log::info!("{codec}: zero-copy capture {}", if wanted { "on (checked on the first frame)" } else { "off (set DISPLAYSWARM_ZEROCOPY=1 to try it)" });
+                            log::debug!("{codec}: zero-copy for screen capture {}", if wanted { "on (checked on the first frame)" } else { "off (set DISPLAYSWARM_ZEROCOPY=1 to try it)" });
                         }
                         return Ok(Self {
                             cfg,
@@ -749,6 +753,8 @@ impl FfmpegEncoder {
                             wzc: None,
                             #[cfg(target_os = "windows")]
                             wzc_gen: 0,
+                            #[cfg(target_os = "windows")]
+                            gpu_frames: codec == "h264_qsv" && qp.is_some() && std::env::var("DISPLAYSWARM_ZEROCOPY").map_or(true, |v| v != "0"),
                             #[cfg(target_os = "windows")]
                             scaler: crate::capture::scale::Scaler::new(),
                         });
@@ -954,8 +960,9 @@ impl FfmpegEncoder {
     /// and encodes it. Any failure turns GPU frames off for good and this frame
     /// is encoded from a CPU copy, so nothing is lost on a still screen.
     fn encode_gpu(&mut self, frame: &Frame, g: &crate::capture::GpuFrame) -> Result<Vec<EncodedPacket>, BoxError> {
-        use super::zerocopy_win::{D3d11Import};
+        use super::zerocopy_win::D3d11Import;
         if self.cfg.codec != "h264_qsv" {
+            self.gpu_frames = false;
             crate::capture::set_gpu_frames(false);
             return self.encode_gpu_on_cpu(frame, g);
         }
@@ -978,6 +985,7 @@ impl FfmpegEncoder {
                 }
                 Err(e) => {
                     log::warn!("{}: zero-copy capture unavailable ({e}); using CPU frames", self.cfg.codec);
+                    self.gpu_frames = false;
                     crate::capture::set_gpu_frames(false);
                     return self.encode_gpu_on_cpu(frame, g);
                 }
@@ -997,6 +1005,7 @@ impl FfmpegEncoder {
             Err(e) => {
                 log::warn!("{}: zero-copy frame failed ({e}); using CPU frames", self.cfg.codec);
                 self.wzc = None;
+                self.gpu_frames = false;
                 crate::capture::set_gpu_frames(false);
                 self.idr.request();
                 self.encode_gpu_on_cpu(frame, g)
@@ -1086,6 +1095,11 @@ impl VideoEncoder for FfmpegEncoder {
             self.idr.request();
         }
         self.pending_bitrate = Some(kbps);
+    }
+
+    #[cfg(target_os = "windows")]
+    fn takes_gpu_frames(&self) -> bool {
+        self.gpu_frames
     }
 
     fn backend_name(&self) -> String {

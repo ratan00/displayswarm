@@ -11,7 +11,9 @@ use crate::display::OutputRegion;
 use std::time::{Duration, Instant};
 use windows::core::{Interface, HSTRING};
 use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, HANDLE, LUID, S_OK};
-use windows::Win32::Graphics::Direct3D11::{ID3D11Device1, ID3D11Texture2D};
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11Device1, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4, IDXGIKeyedMutex, DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE,
 };
@@ -23,6 +25,9 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 const RECHECK: Duration = Duration::from_millis(50);
 /// The driver holds a texture only while it queues a copy.
 const LOCK_MS: u32 = 20;
+/// Our own copies for the zero-copy path: more than the frames in flight (one
+/// waiting, one being encoded, the last one kept for repeats).
+const COPIES: usize = 5;
 
 struct Event(HANDLE);
 
@@ -35,6 +40,30 @@ impl Drop for Event {
     }
 }
 
+thread_local! {
+    /// The capture thread's GPU device, kept across display layout changes: a
+    /// zero-copy encoder is bound to it and takes a second or more to reopen.
+    static DEVICE: std::cell::RefCell<Option<((u32, i32), D3d)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// This thread's device on the GPU `luid`, made on first use or after a loss.
+fn device_on(gpu: &IDXGIAdapter, luid: LUID) -> Result<D3d, String> {
+    let key = (luid.LowPart, luid.HighPart);
+    let share = |d: &D3d| D3d { device: d.device.clone(), context: d.context.clone() };
+    DEVICE.with_borrow_mut(|kept| {
+        if let Some((k, d)) = kept {
+            // SAFETY: a plain query on a live device.
+            if *k == key && unsafe { d.device.GetDeviceRemovedReason() }.is_ok() {
+                return Ok(share(d));
+            }
+        }
+        let d = create_device(Some(gpu))?;
+        let out = share(&d);
+        *kept = Some((key, d));
+        Ok(out)
+    })
+}
+
 /// The textures of one generation, opened on their GPU.
 struct Ring {
     generation: u32,
@@ -43,6 +72,35 @@ struct Ring {
     ready: Event,
     reader: Option<Nv12Reader>,
     staging: Option<(ID3D11Texture2D, u32, u32)>,
+    copies: Vec<ID3D11Texture2D>,
+    next_copy: usize,
+}
+
+impl Ring {
+    /// The shared texture `from` copied (on the GPU) into one of our own, so
+    /// the driver gets its texture back at once.
+    fn copy(&mut self, from: &ID3D11Texture2D, width: u32, height: u32) -> Result<RawFrame, String> {
+        if self.copies.is_empty() {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            // SAFETY: plain COM calls on live objects.
+            unsafe { from.GetDesc(&mut desc) };
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32;
+            desc.CPUAccessFlags = 0;
+            desc.MiscFlags = 0;
+            for _ in 0..COPIES {
+                let mut t = None;
+                unsafe { self.d3d.device.CreateTexture2D(&desc, None, Some(&mut t)) }.map_err(|e| format!("CreateTexture2D: {e}"))?;
+                self.copies.push(t.ok_or("no texture")?);
+            }
+        }
+        let texture = self.copies[self.next_copy % self.copies.len()].clone();
+        self.next_copy = (self.next_copy + 1) % self.copies.len();
+        // SAFETY: same size and format, both on this device.
+        unsafe { self.d3d.context.CopyResource(&texture, from) };
+        let gpu = super::GpuFrame { device: self.d3d.device.clone(), context: self.d3d.context.clone(), texture, width, height };
+        Ok(RawFrame { width, height, data: Vec::new(), gpu: Some(std::sync::Arc::new(gpu)), nv12: false })
+    }
 }
 
 pub struct IddSource {
@@ -54,6 +112,8 @@ pub struct IddSource {
     sequence: u64,
     failed: Option<String>,
     counts: Counts,
+    /// Hand frames on as GPU textures instead of reading them back.
+    zero_copy: bool,
 }
 
 /// Where frames go missing, once a second in the debug log.
@@ -87,16 +147,16 @@ impl IddSource {
     pub fn new(place: &MonitorPlace, monitor_id: u32) -> Result<Self, String> {
         let driver = Driver::open()?.ok_or("DisplaySwarm's display driver is gone")?;
         driver.frame(monitor_id).map_err(|e| format!("the driver has no monitor {monitor_id}: {e}"))?;
-        Ok(Self { driver, monitor_id, gdi_name: place.gdi_name.clone(), out: None, ring: None, sequence: 0, failed: None, counts: Counts::new() })
+        Ok(Self { driver, monitor_id, gdi_name: place.gdi_name.clone(), out: None, ring: None, sequence: 0, failed: None, counts: Counts::new(), zero_copy: false })
     }
 
-    fn open_ring(info: &wire::FrameInfo, out: Option<(u32, u32)>) -> Result<Ring, String> {
+    fn open_ring(info: &wire::FrameInfo, out: Option<(u32, u32)>, zero_copy: bool) -> Result<Ring, String> {
         let luid = LUID { LowPart: info.render_luid_low, HighPart: info.render_luid_high };
         // SAFETY: plain COM calls; names are the driver's, handles are owned by the results.
         unsafe {
             let factory: IDXGIFactory4 = CreateDXGIFactory1().map_err(|e| format!("CreateDXGIFactory1: {e}"))?;
             let gpu: IDXGIAdapter = factory.EnumAdapterByLuid(luid).map_err(|e| format!("the driver's GPU: {e}"))?;
-            let d3d = create_device(Some(&gpu))?;
+            let d3d = device_on(&gpu, luid)?;
             let device: ID3D11Device1 = d3d.device.cast().map_err(|e| format!("ID3D11Device1: {e}"))?;
             let name = |what: &str| HSTRING::from(format!(r"Global\DisplaySwarmIdd-{}-{what}", info.generation));
             let ready = Event(OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, &name("ready")).map_err(|e| format!("the frame event: {e}"))?);
@@ -108,7 +168,7 @@ impl IddSource {
                 let lock = t.cast().map_err(|e| format!("IDXGIKeyedMutex: {e}"))?;
                 textures.push((t, lock));
             }
-            let reader = out.and_then(|(w, h)| match Nv12Reader::probe(&d3d, w, h) {
+            let reader = out.filter(|_| !zero_copy).and_then(|(w, h)| match Nv12Reader::probe(&d3d, w, h) {
                 Ok(()) => Some(Nv12Reader::new(D3d { device: d3d.device.clone(), context: d3d.context.clone() }, w, h)),
                 Err(e) => {
                     log::warn!("Display driver frames: GPU NV12 conversion unavailable ({e}); converting on the CPU");
@@ -116,12 +176,16 @@ impl IddSource {
                 }
             });
             log::info!(
-                "Reading frames from DisplaySwarm's display driver: {}x{}, NV12 on the GPU: {}",
+                "Reading frames from DisplaySwarm's display driver: {}x{}, {}",
                 info.width,
                 info.height,
-                reader.is_some()
+                match (zero_copy, &reader) {
+                    (true, _) => "kept on the GPU",
+                    (false, Some(_)) => "NV12 on the GPU",
+                    (false, None) => "BGRA on the CPU",
+                }
             );
-            Ok(Ring { generation: info.generation, d3d, textures, ready, reader, staging: None })
+            Ok(Ring { generation: info.generation, d3d, textures, ready, reader, staging: None, copies: Vec::new(), next_copy: 0 })
         }
     }
 
@@ -144,16 +208,16 @@ impl IddSource {
         if self.ring.as_ref().map_or(true, |r| r.generation != info.generation) {
             self.ring = None;
             self.sequence = 0;
-            self.ring = Some(Self::open_ring(&info, self.out)?);
+            self.ring = Some(Self::open_ring(&info, self.out, self.zero_copy)?);
         }
         if info.sequence == self.sequence {
             return Ok(None);
         }
         let ring = self.ring.as_mut().expect("just opened");
-        let (texture, lock) = ring.textures.get(info.index as usize).ok_or("the driver named a frame that does not exist")?;
+        let (texture, lock) = ring.textures.get(info.index as usize).cloned().ok_or("the driver named a frame that does not exist")?;
         // SAFETY: a texture is only read between AcquireSync and ReleaseSync.
         // Called through the vtable because a timeout is a success code.
-        let got = unsafe { (Interface::vtable(lock).AcquireSync)(lock.as_raw(), 0, LOCK_MS) };
+        let got = unsafe { (Interface::vtable(&lock).AcquireSync)(lock.as_raw(), 0, LOCK_MS) };
         got.ok().map_err(|e| format!("locking a shared frame: {e}"))?;
         if got != S_OK {
             return Ok(None); // still being written: next round
@@ -162,14 +226,16 @@ impl IddSource {
         self.counts.taken += 1;
         self.sequence = info.sequence;
         let mut picture = Ok(None);
-        if let Some(reader) = ring.reader.as_mut() {
-            if let Err(e) = reader.submit(texture, info.width, info.height) {
+        if self.zero_copy {
+            picture = ring.copy(&texture, info.width, info.height).map(Some);
+        } else if let Some(reader) = ring.reader.as_mut() {
+            if let Err(e) = reader.submit(&texture, info.width, info.height) {
                 log::warn!("Display driver frames: GPU NV12 conversion failed ({e}); reading BGRA");
                 ring.reader = None;
             }
         }
-        if ring.reader.is_none() {
-            picture = read_texture(&ring.d3d, texture, &mut ring.staging, info.width, info.height).map(Some);
+        if !self.zero_copy && ring.reader.is_none() {
+            picture = read_texture(&ring.d3d, &texture, &mut ring.staging, info.width, info.height).map(Some);
         }
         // SAFETY: we hold the lock. Releasing also submits the queued GPU work.
         unsafe { lock.ReleaseSync(0) }.map_err(|e| format!("unlocking a shared frame: {e}"))?;
@@ -252,6 +318,15 @@ impl RawSource for IddSource {
         self.out = (!off && width % 2 == 0 && height % 2 == 0).then_some((width, height));
         self.ring = None;
         self.sequence = 0;
+    }
+
+    fn set_gpu_frames(&mut self, on: bool) {
+        if on != self.zero_copy {
+            self.zero_copy = on;
+            // Pictures still being read back would come out after newer ones.
+            self.ring = None;
+            self.sequence = 0;
+        }
     }
 }
 
@@ -370,5 +445,82 @@ mod tests {
         }
         report("steady movement", ages, 0);
         let _ = unsafe { SetCursorPos(home.x, home.y) };
+    }
+
+    /// This process's CPU time so far, in ms.
+    fn cpu_ms() -> f64 {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        let mut t = [FILETIME::default(); 4];
+        let [a, b, k, u] = &mut t;
+        unsafe { GetProcessTimes(GetCurrentProcess(), a, b, k, u) }.unwrap();
+        [t[2], t[3]].iter().map(|f| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64 / 10_000.0).sum()
+    }
+
+    /// Driver to encoder at the tablet's size and quality: read back and
+    /// uploaded again, against left on the GPU. Adds a monitor. Run it with a
+    /// video playing. Needs the driver and Quick Sync.
+    #[test]
+    #[ignore]
+    fn bench_readback_against_zero_copy() {
+        use crate::capture::windows::WindowsCapturer;
+        use crate::capture::ScreenCapturer;
+        let _ = env_logger::builder().try_init();
+        let (w, h) = (2000u32, 1200u32);
+        let monitor = crate::display::windows_idd::IddProvider.add(Mode { width: w, height: h, refresh_mhz: 60_000 }).expect("monitor");
+        std::thread::sleep(Duration::from_secs(1));
+        let place = monitor.locate().expect("place");
+        let _moving = crate::capture::windows_bench::Animation::start(place.region.x + 100, place.region.y + 100);
+        for round in 0..6 {
+            let zero_copy = round % 2 == 1;
+            let mut src = IddSource::new(&place, place.driver_frames.unwrap()).expect("source");
+            src.set_gpu_frames(zero_copy);
+            let mut cap = WindowsCapturer::from_source(Box::new(src), w, h, None);
+            let mut enc = crate::encoder::create_encoder(w, h, 90, 20_000, Some(16));
+            let (tx, rx) = crossbeam_channel::bounded::<crate::capture::Frame>(1);
+            let worker = std::thread::spawn(move || {
+                let (mut start, mut cpu, mut warm) = (Instant::now(), 0.0, false);
+                let (mut ms, mut age, mut bytes, mut on_gpu) = (Vec::new(), Vec::new(), 0usize, 0usize);
+                let first = Instant::now();
+                // To look at the pictures of both ways side by side.
+                let mut dump = std::env::var("DISPLAYSWARM_DUMP_OUT").ok().map(|p| {
+                    std::io::BufWriter::new(std::fs::File::create(format!("{p}-{}.h264", if zero_copy { "gpu" } else { "cpu" })).unwrap())
+                });
+                for f in rx {
+                    if !warm && first.elapsed() > Duration::from_secs(4) {
+                        (start, cpu, warm) = (Instant::now(), cpu_ms(), true);
+                    }
+                    let t = Instant::now();
+                    let out = enc.encode(&f).expect("encode");
+                    if let Some(d) = &mut dump {
+                        out.iter().for_each(|p| std::io::Write::write_all(d, &p.data).unwrap());
+                    }
+                    if warm {
+                        ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                        age.push((crate::protocol::host_monotonic_us().saturating_sub(f.timestamp_us)) as f64 / 1000.0);
+                        bytes += out.iter().map(|p| p.data.len()).sum::<usize>();
+                        on_gpu += f.gpu.is_some() as usize;
+                    }
+                }
+                let secs = start.elapsed().as_secs_f64();
+                ms.sort_by(f64::total_cmp);
+                age.sort_by(f64::total_cmp);
+                let n = ms.len().max(1);
+                println!(
+                    "{}: {:.1} fps ({on_gpu} of {n} on the GPU), encode {:.1} ms (95% {:.1}, worst {:.0}), captured to encoded {:.1} ms (95% {:.1}), CPU {:.0}% of a core, {:.0} kbps",
+                    if zero_copy { "zero-copy" } else { "read back" },
+                    n as f64 / secs, ms[n / 2], ms[n * 95 / 100], ms[n - 1], age[n / 2], age[n * 95 / 100],
+                    (cpu_ms() - cpu) / secs / 10.0, bytes as f64 * 0.008 / secs
+                );
+            });
+            let end = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < end {
+                if let Ok(Some(f)) = cap.next_frame(Duration::from_millis(100)) {
+                    let _ = tx.send(f);
+                }
+            }
+            drop(tx);
+            worker.join().unwrap();
+        }
     }
 }

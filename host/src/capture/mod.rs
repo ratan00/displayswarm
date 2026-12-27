@@ -209,6 +209,12 @@ pub trait ScreenCapturer: Send {
         self.capture_frame().map(Some)
     }
 
+    /// Whether this session's encoder takes [`GpuFrame`]s. Sources that cannot
+    /// make them ignore it.
+    fn set_gpu_frames(&mut self, on: bool) {
+        let _ = on;
+    }
+
     /// Lifecycle state, for the session state machine and the UIs.
     fn state(&self) -> CaptureState {
         CaptureState::Live

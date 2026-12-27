@@ -70,6 +70,8 @@ pub trait RawSource: Send {
     }
     /// The size the capturer fits pictures to, so a source can do that on the GPU.
     fn set_output_size(&mut self, _width: u32, _height: u32) {}
+    /// Whether to hand pictures on as GPU textures. Called for every frame.
+    fn set_gpu_frames(&mut self, _on: bool) {}
     /// Still getting ready (a virtual monitor being added): no frames yet, but
     /// not failed either.
     fn pending(&self) -> bool {
@@ -143,6 +145,8 @@ pub struct ResilientSource {
     next_try: Instant,
     /// What `set_output_size` said, for `inner` and every capture after it.
     out_size: Option<(u32, u32)>,
+    /// What `set_gpu_frames` said, likewise.
+    gpu_frames: bool,
 }
 
 const MAX_REOPENS: u32 = 40;
@@ -154,7 +158,7 @@ impl ResilientSource {
         open: impl Fn() -> Result<Box<dyn RawSource>, String> + Send + 'static,
         watch: TopologyWatch,
     ) -> Self {
-        ResilientSource { inner: Some(first), open: Box::new(open), watch, failed: None, fails: 0, next_try: Instant::now(), out_size: None }
+        ResilientSource { inner: Some(first), open: Box::new(open), watch, failed: None, fails: 0, next_try: Instant::now(), out_size: None, gpu_frames: false }
     }
 }
 
@@ -178,6 +182,7 @@ impl RawSource for ResilientSource {
                         if let Some((w, h)) = self.out_size {
                             s.set_output_size(w, h);
                         }
+                        s.set_gpu_frames(self.gpu_frames);
                         log::info!("Capture re-created: {}", s.describe());
                         self.inner = Some(s);
                     }
@@ -220,6 +225,13 @@ impl RawSource for ResilientSource {
         }
     }
 
+    fn set_gpu_frames(&mut self, on: bool) {
+        self.gpu_frames = on;
+        if let Some(s) = &mut self.inner {
+            s.set_gpu_frames(on);
+        }
+    }
+
     fn describe(&self) -> String {
         self.inner.as_ref().map_or_else(|| "monitor (re-creating the capture)".to_string(), |s| s.describe())
     }
@@ -257,6 +269,8 @@ pub struct VirtualMonitorSource {
     next_try: Instant,
     /// What `set_output_size` said, for `inner` and every capture after it.
     out_size: Option<(u32, u32)>,
+    /// What `set_gpu_frames` said, likewise.
+    gpu_frames: bool,
 }
 
 /// Rebuilds of a dead capture before giving up.
@@ -299,6 +313,7 @@ impl VirtualMonitorSource {
             missing_since: None,
             next_try: Instant::now(),
             out_size: None,
+            gpu_frames: false,
         }
     }
 
@@ -357,6 +372,7 @@ impl VirtualMonitorSource {
                         if let Some((w, h)) = self.out_size {
                             s.set_output_size(w, h);
                         }
+                        s.set_gpu_frames(self.gpu_frames);
                         log::info!("Capturing virtual monitor {} at {:?}", place.gdi_name, place.region);
                         self.inner = Some(s);
                     }
@@ -401,6 +417,13 @@ impl RawSource for VirtualMonitorSource {
         self.out_size = Some((width, height));
         if let Some(s) = &mut self.inner {
             s.set_output_size(width, height);
+        }
+    }
+
+    fn set_gpu_frames(&mut self, on: bool) {
+        self.gpu_frames = on;
+        if let Some(s) = &mut self.inner {
+            s.set_gpu_frames(on);
         }
     }
 
@@ -521,6 +544,10 @@ impl ScreenCapturer for WindowsCapturer {
             }
             None => Ok(None),
         }
+    }
+
+    fn set_gpu_frames(&mut self, on: bool) {
+        self.source.set_gpu_frames(on);
     }
 
     fn width(&self) -> u32 {
@@ -1298,6 +1325,46 @@ mod tests {
         fn set_output_size(&mut self, w: u32, h: u32) {
             self.1.lock().unwrap().push((self.0, w, h));
         }
+    }
+
+    /// Records `(which capture, on)` of every change of `set_gpu_frames`.
+    type Switches = std::sync::Arc<std::sync::Mutex<Vec<(u32, bool)>>>;
+    struct GpuProbe(u32, Switches, bool);
+
+    impl RawSource for GpuProbe {
+        fn next_raw(&mut self, _t: Duration) -> Result<Option<RawFrame>, BoxError> {
+            Ok(None)
+        }
+        fn describe(&self) -> String {
+            "gpu".into()
+        }
+        fn failure(&self) -> Option<String> {
+            (self.0 == 0 && self.2).then(|| "closed".to_string())
+        }
+        fn set_gpu_frames(&mut self, on: bool) {
+            if on != self.2 {
+                self.2 = on;
+                self.1.lock().unwrap().push((self.0, on));
+            }
+        }
+    }
+
+    #[test]
+    fn a_capture_and_its_replacement_learn_that_the_encoder_takes_gpu_frames() {
+        let seen = Switches::default();
+        let sig = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let (log, n) = (seen.clone(), std::sync::atomic::AtomicU32::new(0));
+        let open = move || {
+            let k = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Box::new(GpuProbe(k, log.clone(), false)) as Box<dyn RawSource>)
+        };
+        let first = open().unwrap();
+        let mut cap = WindowsCapturer::from_source(Box::new(ResilientSource::new(first, open, watch_of(&sig))), 1600, 720, None);
+        cap.set_gpu_frames(true);
+        // The first capture ends here; the one after it has to know as well.
+        let _ = cap.next_frame(Duration::ZERO);
+        cap.set_gpu_frames(false);
+        assert_eq!(*seen.lock().unwrap(), [(0, true), (1, true), (1, false)]);
     }
 
     /// Opens captures of which the first is dead.

@@ -67,8 +67,6 @@ fn check(r: i32, what: &str) -> Result<(), BoxError> {
     }
 }
 
-/// Frames in the NV12 pool: the encoder holds a few while it works.
-const POOL_SIZE: i32 = 8;
 /// Input views kept (one per capture ring texture).
 const MAX_INPUT_VIEWS: usize = 8;
 
@@ -92,6 +90,26 @@ pub fn supported(device: &ID3D11Device) -> bool {
             false
         }
     }
+}
+
+#[cfg(test)]
+fn nv12_array(device: &ID3D11Device, w: u32, h: u32, count: u32, bind: i32) -> windows::core::Result<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: count,
+        Format: DXGI_FORMAT_NV12,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: bind as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut t: Option<ID3D11Texture2D> = None;
+    // Safety: a valid descriptor and out pointer.
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut t)) }?;
+    t.ok_or_else(windows::core::Error::empty)
 }
 
 /// The ffmpeg objects an opened QSV encoder needs to take hardware frames.
@@ -147,7 +165,9 @@ impl D3d11Hw {
             fc.sw_format = AVPixelFormat::AV_PIX_FMT_NV12;
             fc.width = w as i32;
             fc.height = h as i32;
-            fc.initial_pool_size = POOL_SIZE;
+            // Textures one by one, as needed: Intel's driver refuses NV12 arrays
+            // (E_INVALIDARG for every bind flag), which a fixed pool would be.
+            fc.initial_pool_size = 0;
             let fh = &mut *(fc.hwctx as *mut D3d11FramesCtx);
             fh.bind_flags = D3D11_BIND_RENDER_TARGET.0 as u32 | D3D11_BIND_SHADER_RESOURCE.0 as u32;
             check(av_hwframe_ctx_init(this.d3d_frames), "init D3D11 NV12 frame pool")?;
@@ -365,5 +385,31 @@ impl D3d11Import {
         }
         let _ = &self.video_context1;
         Ok(self.qsv_frame)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Which NV12 textures this PC's Intel driver can create.
+    #[test]
+    #[ignore = "needs an Intel GPU; run by hand"]
+    fn list_nv12_pool_support() {
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1};
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.unwrap();
+        let gpu = (0..8)
+            .filter_map(|i| unsafe { factory.EnumAdapters1(i) }.ok())
+            .find(|a| unsafe { a.GetDesc1() }.is_ok_and(|d| d.VendorId == 0x8086))
+            .expect("an Intel GPU");
+        let gpu: IDXGIAdapter = gpu.cast().unwrap();
+        let d3d = crate::capture::windows_dxgi::create_device(Some(&gpu)).unwrap();
+        let (rt, enc, srv) = (D3D11_BIND_RENDER_TARGET.0, D3D11_BIND_VIDEO_ENCODER.0, D3D11_BIND_SHADER_RESOURCE.0);
+        for (name, bind) in [("rt+encoder", rt | enc), ("rt+shader", rt | srv), ("rt", rt), ("encoder", enc), ("shader", srv)] {
+            for (w, h) in [(2000, 1200), (2000, 1184), (1600, 720), (1920, 1088)] {
+                let r = [1, 8].map(|n| nv12_array(&d3d.device, w, h, n, bind).map(|_| "ok".to_string()).unwrap_or_else(|e| format!("{:#x}", e.code().0)));
+                println!("{name:11} {w}x{h}: single {}, array of 8 {}", r[0], r[1]);
+            }
+        }
     }
 }
