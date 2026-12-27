@@ -124,6 +124,37 @@ class SettingsActivity : AppCompatActivity() {
             })
         }
 
+        val updates = section("App updates")
+        val current = try { packageManager.getPackageInfo(packageName, 0).versionName ?: "?" } catch (e: Exception) { "?" }
+        val updateStatus = text("Version $current", 14f, muted)
+        updates.addView(updateStatus.apply { setPadding(0, dp(8), 0, dp(8)) })
+        var releasePage = UpdateChecker.RELEASES_PAGE
+        val updateButton = themedButton("Check for updates") {}
+        fun checkForUpdates(force: Boolean) {
+            updateStatus.text = "Version $current, checking for updates\u2026"
+            Thread {
+                val latest = UpdateChecker.latest(applicationContext, force)
+                runOnUiThread {
+                    updateStatus.text = when {
+                        latest == null -> "Version $current. Could not check for updates."
+                        UpdateChecker.isNewer(current, latest.tag) -> "Version $current. Update available: ${latest.tag}"
+                        else -> "Version $current. You are up to date."
+                    }
+                    if (latest != null && UpdateChecker.isNewer(current, latest.tag)) {
+                        releasePage = latest.url
+                        updateButton.text = "Download ${latest.tag}"
+                    }
+                }
+            }.start()
+        }
+        updateButton.setOnClickListener {
+            if (updateButton.text.startsWith("Download")) {
+                openLink(releasePage)
+            } else checkForUpdates(force = true)
+        }
+        updates.addView(updateButton)
+        checkForUpdates(force = false)
+
         section("Screen").apply {
             switchRow("Keep screen on", null, state.keepScreenOn) { state.keepScreenOn = it; s.keepScreenOn = it; actions.settingsChanged() }
             switchRow("Lock rotation", "Stay sideways, whichever way the phone is held", state.rotationLock) { actions.setRotationLock(it) }
@@ -175,36 +206,19 @@ class SettingsActivity : AppCompatActivity() {
             chips(all.map { it.label }, all.indexOf(state.penButton2)) { state.penButton2 = all[it]; s.penButton2 = all[it]; actions.settingsChanged() }
         }
 
-        val about = section("About")
-        val current = try { packageManager.getPackageInfo(packageName, 0).versionName ?: "?" } catch (e: Exception) { "?" }
-        val updateStatus = text("Version $current", 14f, muted)
-        about.addView(updateStatus.apply { setPadding(0, dp(8), 0, dp(8)) })
-        var releasePage = UpdateChecker.RELEASES_PAGE
-        val updateButton = themedButton("Check for updates") {}
-        fun checkForUpdates(force: Boolean) {
-            updateStatus.text = "Version $current, checking for updates\u2026"
-            Thread {
-                val latest = UpdateChecker.latest(applicationContext, force)
-                runOnUiThread {
-                    updateStatus.text = when {
-                        latest == null -> "Version $current. Could not check for updates."
-                        UpdateChecker.isNewer(current, latest.tag) -> "Version $current. Update available: ${latest.tag}"
-                        else -> "Version $current. You are up to date."
-                    }
-                    if (latest != null && UpdateChecker.isNewer(current, latest.tag)) {
-                        releasePage = latest.url
-                        updateButton.text = "Download ${latest.tag}"
-                    }
-                }
-            }.start()
+        section("Developer").apply {
+            addView(text("DisplaySwarm is free and open source, made by ARATAN.", 14f, muted).apply { setPadding(0, dp(8), 0, dp(4)) })
+            addView(themedButton("GitHub: ratan00") { openLink(DEVELOPER_GITHUB) })
+            addView(themedButton("Instagram: @dev.aratan") { openLink(DEVELOPER_INSTAGRAM) })
         }
-        updateButton.setOnClickListener {
-            if (updateButton.text.startsWith("Download")) {
-                startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(releasePage)))
-            } else checkForUpdates(force = true)
+    }
+
+    private fun openLink(url: String) {
+        try {
+            startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url)))
+        } catch (e: android.content.ActivityNotFoundException) {
+            android.widget.Toast.makeText(this, "No app can open $url", android.widget.Toast.LENGTH_LONG).show()
         }
-        about.addView(updateButton)
-        checkForUpdates(force = false)
     }
 
     private fun themedButton(label: String, onClick: () -> Unit) =
@@ -272,6 +286,9 @@ class SettingsActivity : AppCompatActivity() {
         addView(group)
     }
 }
+
+internal const val DEVELOPER_GITHUB = "https://github.com/ratan00"
+internal const val DEVELOPER_INSTAGRAM = "https://www.instagram.com/dev.aratan/"
 
 /** How [SettingsActivity] reaches the running session's UI state and actions (same process). */
 object SettingsBridge {
