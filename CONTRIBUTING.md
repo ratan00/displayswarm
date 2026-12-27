@@ -41,6 +41,26 @@ Also `cargo test --locked` in `lamco-pipewire/`. To type-check the Windows code 
 cargo check --locked --lib --bins --no-default-features --target x86_64-pc-windows-gnu
 ```
 
+### On Windows
+
+PowerShell; needs the MSVC build tools, LLVM, and the BtbN `win64-gpl-shared` FFmpeg build n8.1 unpacked somewhere:
+
+```powershell
+$env:FFMPEG_DIR = 'C:\deps\ffmpeg'                   # contains bin\, lib\, include\
+$env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
+$env:PATH = "$env:FFMPEG_DIR\bin;$env:PATH"          # so the exes find the DLLs
+cd host; cargo build --release
+cd ..; packaging\windows\package.ps1                 # the zip
+```
+
+### Linux packages
+
+```sh
+cd packaging/arch && makepkg -f           # Arch
+packaging/debian/build-deb.sh             # .deb
+packaging/appimage/build-appimage.sh      # AppImage
+```
+
 ### Ignored tests
 
 Tests that need a desktop session, real hardware or a kernel module are `#[ignore]`d, so CI does
