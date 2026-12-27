@@ -960,8 +960,10 @@ fn wire_callbacks(ui: &MainWindow) {
         }
     });
     ui.on_install_driver({
+        let service = weak.clone();
         let weak = ui.as_weak();
         move || {
+            let service = service.clone();
             if let Some(ui) = weak.upgrade() {
                 ui.set_driver_busy(true);
                 ui.set_driver_status("Waiting for Windows' administrator prompt\u{2026}".into());
@@ -976,6 +978,7 @@ fn wire_callbacks(ui: &MainWindow) {
                     ui.set_driver_need(driver_need(state));
                     match result {
                         Ok(done) => {
+                            send(&service, Request::DisplayDriverChanged);
                             ui.set_driver_ask(false);
                             ui.set_banner(done.into());
                         }
@@ -996,16 +999,22 @@ fn wire_callbacks(ui: &MainWindow) {
         }
     });
     ui.on_setup_display({
+        let service = weak.clone();
         let ui_weak = ui.as_weak();
         move || {
+            let service = service.clone();
             // Privileged and slow (pkexec): off the UI thread.
             let ui_weak = ui_weak.clone();
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_display_status_text("Setting up\u{2026}".into());
             }
             std::thread::spawn(move || {
+                let before = driver_need_now();
                 let report = displayswarm_host::display::run_setup(None);
                 let need = driver_need_now();
+                if before != DriverNeed::None && need == DriverNeed::None {
+                    send(&service, Request::DisplayDriverChanged);
+                }
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = ui_weak.upgrade() {
                         ui.set_driver_need(need);

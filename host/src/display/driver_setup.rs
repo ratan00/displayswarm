@@ -130,7 +130,7 @@ mod imp {
         // The device appears a moment after the installer is done.
         for _ in 0..20 {
             if state() == DriverState::Ready {
-                return Ok("The display driver is installed. Extend is available within half a minute.".into());
+                return Ok("The display driver is installed. Connected devices reconnect now.".into());
             }
             std::thread::sleep(std::time::Duration::from_millis(500));
         }

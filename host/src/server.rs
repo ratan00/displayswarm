@@ -369,6 +369,11 @@ impl SessionManager {
         caps
     }
 
+    /// Makes the next [`Self::capabilities`] look again.
+    pub fn forget_capabilities(&self) {
+        *self.caps_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     /// The last capabilities lookup, however old, without looking again; `None`
     /// before the first one. For callers that must not block (the UI state).
     pub fn capabilities_peek(&self) -> Option<crate::display::model::Capabilities> {

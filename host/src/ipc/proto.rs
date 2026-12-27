@@ -90,6 +90,9 @@ pub enum Request {
     Identify { device_id: String },
     StartServer,
     StopServer,
+    /// The display driver was installed or updated: look at what this PC can do
+    /// again and restart a running server, so connected devices come back on it.
+    DisplayDriverChanged,
     SetGlobalSettings { settings: GlobalSettings },
     /// Re-measures every phone's audio latency and re-sends the common delay.
     SyncAudioNow,
@@ -417,6 +420,7 @@ mod tests {
             Request::ForgetDevice { device_id: "a".into() },
             Request::Identify { device_id: "a".into() },
             Request::StartServer,
+            Request::DisplayDriverChanged,
             Request::StopServer,
             Request::SetGlobalSettings { settings: GlobalSettings::default() },
             Request::SyncAudioNow,

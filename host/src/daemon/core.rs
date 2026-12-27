@@ -453,6 +453,21 @@ impl DaemonCore {
                 self.stop_server();
                 Ok(Response::Ok)
             }
+            Request::DisplayDriverChanged => {
+                self.manager.forget_capabilities();
+                if self.server_info().running {
+                    self.stop_server();
+                    let core = self.clone();
+                    tokio::spawn(async move {
+                        if core.wait_stopped(Duration::from_secs(15)).await {
+                            core.start_server();
+                        } else {
+                            log::warn!("The server did not stop, so connected devices keep their screens as they are");
+                        }
+                    });
+                }
+                Ok(Response::Ok)
+            }
             Request::SetGlobalSettings { settings } => {
                 settings.validate()?;
                 self.apply_settings(settings)?;
@@ -849,6 +864,39 @@ mod tests {
         assert_eq!(info.status, "Server stopped");
         // And it can start again.
         core.handle(Request::StartServer).await.unwrap();
+        assert!(core.server_info().running);
+        core.stop_server();
+        assert!(core.wait_stopped(Duration::from_secs(5)).await);
+    }
+
+    #[tokio::test]
+    async fn a_new_display_driver_restarts_only_a_running_server() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let starts = Arc::new(AtomicUsize::new(0));
+        let counted = starts.clone();
+        let runner: Box<ServerRunner> = Box::new(move |_config, _manager, mut stop, _status| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let _ = stop.wait_for(|s| *s).await;
+                Ok(())
+            })
+        });
+        let manager = SessionManager::new(DeviceStore::in_memory(), server::Backends::default());
+        let core = DaemonCore::new(manager, runner, None, LogBuffer::new());
+
+        core.handle(Request::DisplayDriverChanged).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!core.server_info().running, "a stopped server stays stopped");
+
+        core.handle(Request::StartServer).await.unwrap();
+        core.handle(Request::DisplayDriverChanged).await.unwrap();
+        for _ in 0..100 {
+            if starts.load(Ordering::SeqCst) == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(starts.load(Ordering::SeqCst), 2, "stopped and started again");
         assert!(core.server_info().running);
         core.stop_server();
         assert!(core.wait_stopped(Duration::from_secs(5)).await);
