@@ -25,8 +25,6 @@ One app, several devices at once, over USB or Wi-Fi. Free and open source, with 
 - **Everything else.** Shared clipboard, file transfer and per-device settings.
 - **Music without a PC.** Play songs, radio or your own files on one phone and up to 8 others join by scanning a code.
 
-The redesigned apps, code pairing, phone-to-phone music and the Windows app are newer than release 0.3.1. Until the next release, [build from source](CONTRIBUTING.md) to get them.
-
 ## Get started
 
 1. Install the PC app and the Android app (Android 8+) from [Releases](https://github.com/ratan00/displayswarm/releases):
@@ -36,9 +34,9 @@ The redesigned apps, code pairing, phone-to-phone music and the Windows app are 
    | Arch, CachyOS, Manjaro | `.pkg.tar.zst`: `sudo pacman -U file` |
    | Debian, Ubuntu | `.deb`: `sudo apt install ./file` |
    | Any Linux | `.AppImage`: `chmod +x` and run ([USB needs one more step](#usb-with-the-appimage)) |
-   | Windows 10/11 | `.zip`, from the next release on: unzip and run `displayswarm.exe` |
+   | Windows 10/11 | `.zip`: unzip and run `displayswarm.exe` |
 
-2. Open both apps. Plug in the USB cable, or click **Show pairing code** on the PC and scan it with the phone. Release 0.3.1 pairs with a PIN.
+2. Open both apps. Plug in the USB cable, or click **Show pairing code** on the PC and scan it with the phone.
 3. Choose what the device does.
 
 **On Windows:**

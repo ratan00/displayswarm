@@ -5,13 +5,8 @@ reasoning and sources behind the finding numbers S1-S8, G1-G9 and F1-F10 used in
 
 ## Where the project stands
 
-`main` is release 0.3.1. Three lines of work exist beyond it:
-
-| Branch | Holds | State |
-|---|---|---|
-| `claude/inspiring-knuth-9u6kgx` | Everything under "Done" below | Builds; host, IPC and Android unit tests pass; not tried on a real phone |
-| `ccr-30a8a4d9-d7w5l3` | The November improvements | Fully contained in the branch above |
-| `windows-host` | 17 commits of Windows work, tried on a real Windows PC | Merged into the branch above on 2026-12-25 |
+`main` is release 1.0.0. It holds everything below, plus DisplaySwarm's own Windows display driver
+(`driver/idd`), which keeps the PC's desktop smooth in Extend.
 
 ### Done since 0.3.1
 
@@ -58,7 +53,7 @@ reasoning and sources behind the finding numbers S1-S8, G1-G9 and F1-F10 used in
 |---|---|---|
 | M1 | **Run the merged Windows host.** Audio comes from `windows-host`, because that code ran on hardware. The November alternative, with the phone's microphone through a virtual cable, was dropped as untested; it is in commit `7970c39` if wanted. | A Windows PC |
 | M2 | **Try it on devices:** pairing code, file transfer, rotation, a weak Wi-Fi link, two phones at once, the release APK after the toolchain update, phone-to-phone sound in the harder cases (one phone as the hotspot, the screen off, Android 14 and 15), Extend on a real Sway and Hyprland. | A phone and a tablet |
-| M3 | **Release 0.4.0** once M1 and M2 are in and a manual `release` run built every package. | M1, M2 |
+| M3 | **Release 1.0.0** once M1 and M2 are in and a manual `release` run built every package. | M1, M2 |
 | N1 | **HEVC** for network sessions: `hevc_vaapi`/`nvenc`/`qsv`/`amf`, VPS/SPS/PPS handling, choice in `HelloAck`, fall back to H.264 when the encoder does not open. | A GPU with an HEVC encoder |
 | N2 | **Split `server.rs`** (4,700 lines) into accept, manager, session and pipeline. A pure move. | |
 
