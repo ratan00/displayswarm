@@ -189,10 +189,17 @@ impl Drop for Inner {
 /// notices the changed rate fields on the next frame and resets its session in
 /// a few milliseconds, where a full reinit costs seconds (a new MFX session):
 /// long enough for the phone to read the stall as congestion and ask for yet
-/// another bitrate, so the stream never recovers.
+/// another bitrate, so the stream never recovers. Some drivers refuse the
+/// reset (UHD 620, low-power mode: EINVAL on the next frame, whichever rate
+/// fields change); the encoder then reinitialises instead, rate-limited by
+/// [`FfmpegEncoder::reinit_after`].
 fn has_live_bitrate(codec: &str) -> bool {
-    codec == "h264_qsv"
+    codec == "h264_qsv" && !LIVE_BITRATE_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
 }
+
+/// The driver refused a live change once: later encoders (a rotation, the
+/// next session) reinitialise straight away instead of paying for another try.
+static LIVE_BITRATE_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 impl Inner {
     fn open(cfg: &Config) -> Result<Self, BoxError> {
@@ -461,6 +468,15 @@ pub struct FfmpegEncoder {
     last_pts: i64,
     /// Bitrate to apply at the next IDR (ffmpeg cannot change it on an open context).
     pending_bitrate: Option<u32>,
+    /// Bitrate changes go to the open context ([`has_live_bitrate`]) until one
+    /// is refused; then they reinitialise, as for other encoders.
+    live_bitrate: bool,
+    /// A live change was just made: a failing next frame means it was refused.
+    live_check: bool,
+    /// No bitrate reinit before this: a slow reinit (seconds, for QSV) stalls
+    /// the stream, the phone reads the stall as congestion and asks for
+    /// another bitrate, and back-to-back reinits never let it recover.
+    reinit_after: Option<std::time::Instant>,
     /// Zero-copy importer for DMA-BUF frames, built on the first one.
     #[cfg(target_os = "linux")]
     zc: Option<super::zerocopy::VaapiImport>,
@@ -573,6 +589,9 @@ impl FfmpegEncoder {
                             idr: IdrScheduler::new(),
                             last_pts: -1,
                             pending_bitrate: None,
+                            live_bitrate: has_live_bitrate(codec),
+                            live_check: false,
+                            reinit_after: None,
                             #[cfg(target_os = "linux")]
                             zc: None,
                             inner_gen: 0,
@@ -611,10 +630,13 @@ impl FfmpegEncoder {
         if !want_idr {
             return;
         }
+        if !self.live_bitrate && self.reinit_after.is_some_and(|t| std::time::Instant::now() < t) {
+            return; // keep it pending; the latest request wins when the wait is over
+        }
         if let Some(kbps) = self.pending_bitrate.take() {
             let mut cfg = self.cfg.clone();
             cfg.bitrate_kbps = kbps;
-            if has_live_bitrate(cfg.codec) {
+            if self.live_bitrate {
                 // No new context: `inner_gen` stays, so the zero-copy importer is kept too.
                 self.inner.set_live_bitrate(&cfg, kbps);
                 #[cfg(target_os = "windows")]
@@ -623,11 +645,21 @@ impl FfmpegEncoder {
                 }
                 log::info!("{}: bitrate {} -> {} kbps (live)", cfg.codec, self.cfg.bitrate_kbps, kbps);
                 self.cfg = cfg;
+                self.live_check = true;
                 return;
             }
-            match Inner::open(&cfg) {
+            let started = std::time::Instant::now();
+            let opened = Inner::open(&cfg);
+            self.note_reinit(started.elapsed());
+            match opened {
                 Ok(inner) => {
-                    log::info!("{}: bitrate {} -> {} kbps (reinitialised at IDR)", cfg.codec, self.cfg.bitrate_kbps, kbps);
+                    log::info!(
+                        "{}: bitrate {} -> {} kbps (reinitialised at IDR in {} ms)",
+                        cfg.codec,
+                        self.cfg.bitrate_kbps,
+                        kbps,
+                        started.elapsed().as_millis()
+                    );
                     self.inner = inner;
                     self.cfg = cfg;
                     self.inner_gen += 1;
@@ -635,6 +667,13 @@ impl FfmpegEncoder {
                 Err(e) => log::warn!("{}: bitrate reinit failed, keeping old context: {}", cfg.codec, e),
             }
         }
+    }
+
+    /// After a reinit that took `took`, the next one waits ten times as long
+    /// (capped at 30 s), so reinits cost at most about a tenth of the time.
+    fn note_reinit(&mut self, took: std::time::Duration) {
+        self.reinit_after = (took > std::time::Duration::from_millis(200))
+            .then(|| std::time::Instant::now() + (took * 10).min(std::time::Duration::from_secs(30)));
     }
 
     fn packets(&mut self, out: Vec<(Vec<u8>, bool)>, timestamp_us: u64) -> Vec<EncodedPacket> {
@@ -789,7 +828,23 @@ impl VideoEncoder for FfmpegEncoder {
         self.last_pts = pts;
 
         let cfg = self.cfg.clone();
-        let out = self.inner.encode(&cfg, &mut self.nv12, pts, want_idr)?;
+        let out = match self.inner.encode(&cfg, &mut self.nv12, pts, want_idr) {
+            Err(e) if std::mem::take(&mut self.live_check) => {
+                // The driver refused the live change: reinitialise at the new
+                // bitrate (on this frame, as an IDR) and do so from now on,
+                // instead of failing over to a slower encoder.
+                log::warn!("{}: live bitrate change refused ({e}); reinitialising instead from now on", cfg.codec);
+                self.live_bitrate = false;
+                LIVE_BITRATE_REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
+                let started = std::time::Instant::now();
+                self.inner = Inner::open(&cfg)?;
+                self.note_reinit(started.elapsed());
+                self.inner_gen += 1;
+                self.inner.encode(&cfg, &mut self.nv12, pts, true)?
+            }
+            r => r?,
+        };
+        self.live_check = false;
         Ok(self.packets(out, frame.timestamp_us))
     }
 
