@@ -221,6 +221,7 @@ pub fn run(encoder: Option<&str>, tray_mode: &str) -> Vec<DiagItem> {
     out.push(vaapi_check());
     out.push(uinput_check());
     out.push(usb_check());
+    out.extend(crate::transport::usbdk_installed().map(usbdk_check));
 
     out.push(match tray_mode {
         "tray" => item("Tray", DiagStatus::Ok, "StatusNotifierItem registered"),
@@ -328,9 +329,30 @@ fn usb_check() -> DiagItem {
     }
 }
 
+fn usbdk_check(installed: bool) -> DiagItem {
+    let name = "UsbDk (USB without USB debugging)";
+    if installed {
+        item(name, DiagStatus::Ok, "installed; phones can connect by USB with USB debugging off")
+    } else {
+        item(
+            name,
+            DiagStatus::Warn,
+            "not installed; most phones then connect by USB only with USB debugging on. Wi-Fi is not affected",
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_usbdk_is_a_warning_that_names_the_consequence() {
+        assert_eq!(usbdk_check(true).status, DiagStatus::Ok);
+        let missing = usbdk_check(false);
+        assert_eq!(missing.status, DiagStatus::Warn);
+        assert!(missing.detail.contains("USB debugging on") && missing.detail.contains("Wi-Fi"));
+    }
 
     #[test]
     fn checks_always_produce_the_core_items() {

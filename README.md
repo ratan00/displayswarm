@@ -87,6 +87,7 @@ Unzip `DisplaySwarm-*-windows-x64.zip` anywhere, keep the DLLs next to the `.exe
 
 - **Encoder:** the first one that opens wins: NVENC, then Intel Quick Sync, AMD AMF, Media Foundation, and software libx264 as the last resort. A current GPU driver gives the lowest latency.
 - **Firewall:** on Wi-Fi, Windows asks to allow `displayswarm-hostd.exe` the first time it listens. Allow it on private networks. USB needs no rule.
+- **USB with USB debugging off:** most phones need [UsbDk](https://github.com/daynix/UsbDk/releases) on the PC for this. The app says so when it is missing. With USB debugging on, or over Wi-Fi, it is normally not needed.
 - **Extend mode (optional):** the phone as an extra monitor needs DisplaySwarm's display driver. The app offers to install it (one administrator prompt, no Windows test mode); `displayswarm-hostd --uninstall-display-driver` removes it. Mirror works without it.
 - **Licence:** the zip bundles the GPL build of FFmpeg, so its licence text is included.
 

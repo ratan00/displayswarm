@@ -12,6 +12,13 @@ Install
 3. Open the DisplaySwarm app on the phone and connect by USB cable, or pick the
    PC in the list over Wi-Fi.
 
+USB without USB debugging
+-------------------------
+Most phones connect by USB with USB debugging turned off only if UsbDk is
+installed on the PC (free: https://github.com/daynix/UsbDk/releases). Without it,
+turn on USB debugging on the phone, or use Wi-Fi. DisplaySwarm shows a note when
+UsbDk is missing; Diagnostics shows whether it is installed.
+
 Wi-Fi and the firewall
 ----------------------
 The first time the host listens on the network, Windows Defender Firewall asks

@@ -88,8 +88,12 @@ struct Api {
 }
 
 fn api() -> Option<&'static Api> {
-    static API: OnceLock<Option<Api>> = OnceLock::new();
-    API.get_or_init(|| {
+    static API: OnceLock<Api> = OnceLock::new();
+    if let Some(api) = API.get() {
+        return Some(api);
+    }
+    // Only success is kept: UsbDk may be installed while DisplaySwarm runs.
+    let api = (|| {
         // Safety: System32 only (no search of the working directory), and each
         // symbol is cast to the signature UsbDkHelper.h declares for it.
         unsafe {
@@ -111,8 +115,8 @@ fn api() -> Option<&'static Api> {
             log::debug!("UsbDk helper loaded");
             Some(api)
         }
-    })
-    .as_ref()
+    })()?;
+    Some(API.get_or_init(|| api))
 }
 
 /// Whether UsbDk is installed (its helper library loads).

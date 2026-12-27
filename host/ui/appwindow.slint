@@ -201,6 +201,9 @@ export component MainWindow inherits Window {
     in-out property <bool> driver-ask: false;
     in-out property <bool> driver-busy: false;
     in-out property <string> driver-status: "";
+    // Windows: UsbDk, which lets phones connect by USB with USB debugging off.
+    in-out property <bool> usbdk-missing: false;
+    in-out property <bool> usbdk-dismissed: false;
 
     in-out property <int> tab: 0;
 
@@ -223,6 +226,8 @@ export component MainWindow inherits Window {
     callback setup-display();
     callback install-driver();
     callback decline-driver();
+    callback get-usbdk();
+    callback dismiss-usbdk();
     callback refresh-wifi();
     callback start-pairing();
     callback start-qr-pairing();
@@ -338,7 +343,7 @@ export component MainWindow inherits Window {
             }
 
             // ---- Messages
-            if !root.daemon-connected || root.banner != "" || (root.tab != 0 && (root.pairing || root.pending-device-name != "")) || (root.tab == 0 && root.driver-need != DriverNeed.none && !root.driver-ask): VerticalLayout {
+            if !root.daemon-connected || root.banner != "" || (root.tab != 0 && (root.pairing || root.pending-device-name != "")) || (root.tab == 0 && root.driver-need != DriverNeed.none && !root.driver-ask) || (root.tab == 0 && root.usbdk-missing && !root.usbdk-dismissed): VerticalLayout {
                 padding-right: root.narrow ? 8px : 12px;
                 spacing: 8px;
                 if !root.daemon-connected || root.banner != "": Callout {
@@ -351,6 +356,13 @@ export component MainWindow inherits Window {
                     text: root.driver-need == DriverNeed.install ? "Extend needs the display driver, which is not installed." : root.driver-need == DriverNeed.update ? "The display driver needs an update." : "The display driver does not respond.";
                     action: root.driver-need == DriverNeed.install ? "Install" : root.driver-need == DriverNeed.update ? "Update" : "Repair";
                     activated => { root.driver-ask = true; }
+                }
+                if root.tab == 0 && root.usbdk-missing && !root.usbdk-dismissed: Callout {
+                    text: "UsbDk is not installed. Without it, most phones connect by USB cable only with USB debugging turned on. Wi-Fi is not affected.";
+                    action: "Get UsbDk";
+                    closable: true;
+                    activated => { root.get-usbdk(); }
+                    closed => { root.dismiss-usbdk(); }
                 }
                 if root.pending-device-name != "" && root.tab != 0: Callout {
                     text: root.pending-device-name + " connected. Choose what to use it for.";
@@ -555,6 +567,7 @@ export component MainWindow inherits Window {
                         alignment: start;
                         Btn { text: "Check again"; clicked => { root.refresh-diagnostics(); } }
                         Btn { text: "Set up virtual display"; clicked => { root.setup-display(); } }
+                        if root.usbdk-missing: Btn { text: "Get UsbDk"; clicked => { root.get-usbdk(); } }
                     }
                     if root.display-status-text != "": Muted { text: root.display-status-text; }
                 }

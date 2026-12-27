@@ -13,6 +13,18 @@ mod usbdk;
 #[cfg(windows)]
 mod winusb_control;
 
+/// Where to get UsbDk.
+pub const USBDK_URL: &str = "https://github.com/daynix/UsbDk/releases";
+
+/// Whether UsbDk is installed. Without it most phones connect by USB only with
+/// USB debugging on. `None` where it is not needed (not Windows).
+pub fn usbdk_installed() -> Option<bool> {
+    #[cfg(windows)]
+    return Some(usbdk::available());
+    #[cfg(not(windows))]
+    None
+}
+
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;

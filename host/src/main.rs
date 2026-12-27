@@ -27,6 +27,7 @@ use displayswarm_host::daemon::{self, logging, DaemonOptions};
 use displayswarm_host::devices::{Role, VideoQuality};
 use displayswarm_host::display::driver_setup::{self, DriverState};
 use displayswarm_host::ipc::*;
+use displayswarm_host::transport::{usbdk_installed, USBDK_URL};
 use displayswarm_host::ui_model::{live_text, sparkline_path, transport_label, History};
 
 slint::include_modules!();
@@ -495,6 +496,36 @@ fn check_driver(ui: &MainWindow) {
                 ui.set_driver_ask(ask);
             }
         });
+    });
+}
+
+/// Where closing the note about UsbDk is remembered.
+fn usbdk_note_marker() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?;
+    Some(std::path::PathBuf::from(base).join("displayswarm").join("usbdk-note-closed"))
+}
+
+/// Looks for UsbDk, off the UI thread, and again every few seconds while it is
+/// missing, so the note goes away once it is installed.
+fn check_usbdk(ui: &MainWindow) {
+    ui.set_usbdk_dismissed(usbdk_note_marker().is_some_and(|m| m.exists()));
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let mut shown = false;
+        loop {
+            let missing = usbdk_installed() == Some(false);
+            if missing != shown {
+                shown = missing;
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    ui.set_usbdk_missing(missing);
+                    ui.invoke_refresh_diagnostics();
+                });
+            }
+            if !missing {
+                return;
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        }
     });
 }
 
@@ -988,6 +1019,32 @@ fn wire_callbacks(ui: &MainWindow) {
             });
         }
     });
+    ui.on_get_usbdk({
+        let weak = ui.as_weak();
+        move || {
+            // Explorer hands the address to the default browser.
+            if let Err(e) = std::process::Command::new("explorer.exe").arg(USBDK_URL).spawn() {
+                log::warn!("Could not open the browser: {e}");
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_banner(format!("UsbDk is at {USBDK_URL}").into());
+                }
+            }
+        }
+    });
+    ui.on_dismiss_usbdk({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_usbdk_dismissed(true);
+            }
+            if let Some(m) = usbdk_note_marker() {
+                let _ = m.parent().map(std::fs::create_dir_all);
+                if let Err(e) = std::fs::write(&m, "") {
+                    log::warn!("Could not remember that the UsbDk note was closed: {e}");
+                }
+            }
+        }
+    });
     ui.on_decline_driver({
         let weak = ui.as_weak();
         move || {
@@ -1082,6 +1139,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ui = MainWindow::new()?;
     apply_platform_text(&ui);
     check_driver(&ui);
+    check_usbdk(&ui);
     let model = Rc::new(VecModel::<DeviceRow>::default());
     STATE.with(|s| s.borrow_mut().model = Some(model.clone()));
     ui.set_devices(ModelRc::from(model));
@@ -1142,6 +1200,9 @@ mod tests {
         ui.set_driver_status("The display driver was not installed: Windows' administrator prompt was declined.".into());
         shot("declined-narrow", 560, 760);
         ui.set_driver_ask(false);
+        ui.set_usbdk_missing(true);
         shot("notice", 1100, 720);
+        ui.set_driver_need(DriverNeed::None);
+        shot("usbdk-narrow", 560, 760);
     }
 }
