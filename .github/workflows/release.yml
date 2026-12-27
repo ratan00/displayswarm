@@ -156,7 +156,10 @@ jobs:
           export DS_KEYSTORE="$RUNNER_TEMP/release.jks"
           echo "$DS_KEYSTORE_BASE64" | base64 -d > "$DS_KEYSTORE"
           cd client-android && ./gradlew assembleRelease
-      - run: cp client-android/app/build/outputs/apk/release/app-release.apk DisplaySwarm-${GITHUB_REF_NAME#v}.apk
+      # Named after the app's own version: a manual run has a branch name, not a tag.
+      - run: |
+          ver=$(sed -n 's/.*versionName = "\(.*\)".*/\1/p' client-android/app/build.gradle.kts)
+          test -n "$ver" && cp client-android/app/build/outputs/apk/release/app-release.apk "DisplaySwarm-$ver.apk"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: apk
