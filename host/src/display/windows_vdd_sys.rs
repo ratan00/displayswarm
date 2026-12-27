@@ -23,8 +23,9 @@ use windows::Win32::Devices::Display::{
     DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig, SetDisplayConfig,
     DISPLAYCONFIG_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
     DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
-    DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ALL_PATHS, SDC_ALLOW_CHANGES, SDC_APPLY,
-    SDC_SAVE_TO_DATABASE, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
+    DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TOPOLOGY_CLONE, DISPLAYCONFIG_TOPOLOGY_ID,
+    QDC_ALL_PATHS, QDC_DATABASE_CURRENT, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_SAVE_TO_DATABASE, SDC_TOPOLOGY_EXTEND,
+    SDC_USE_SUPPLIED_DISPLAY_CONFIG,
 };
 use windows::Win32::Foundation::{ERROR_SUCCESS, HWND, LUID};
 use windows::Win32::Graphics::Gdi::{
@@ -244,6 +245,36 @@ fn attach_path(wanted: impl Fn(&DISPLAYCONFIG_PATH_INFO) -> bool) -> Result<(), 
 /// Extends the desktop onto one target of the adapter `adapter`.
 pub(super) fn attach_monitor(adapter: LUID, target_id: u32) -> Result<(), String> {
     attach_path(|p| p.targetInfo.id == target_id && same_luid(p.targetInfo.adapterId, adapter))
+}
+
+/// Whether Windows shows the same picture on all monitors (Win+P, Duplicate).
+fn desktop_is_duplicated() -> bool {
+    let (mut np, mut nm) = (0u32, 0u32);
+    if unsafe { GetDisplayConfigBufferSizes(QDC_DATABASE_CURRENT, &mut np, &mut nm) } != ERROR_SUCCESS {
+        return false;
+    }
+    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+    let mut topology = DISPLAYCONFIG_TOPOLOGY_ID::default();
+    let rc = unsafe {
+        QueryDisplayConfig(QDC_DATABASE_CURRENT, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), Some(&mut topology))
+    };
+    rc == ERROR_SUCCESS && topology == DISPLAYCONFIG_TOPOLOGY_CLONE
+}
+
+/// Switches a duplicated desktop to Extend, as Win+P does; Windows remembers it
+/// for this set of monitors. While duplicated, a monitor of ours has no desktop
+/// area of its own and is listed as a target of the GPU's adapter, not of ours,
+/// so [`monitor_place`] and [`attach_monitor`] cannot find it. `Ok(false)`: the
+/// desktop was not duplicated.
+pub(super) fn extend_duplicated_desktop() -> Result<bool, String> {
+    if !desktop_is_duplicated() {
+        return Ok(false);
+    }
+    match unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND) } {
+        0 => Ok(true),
+        rc => Err(format!("SetDisplayConfig(extend) returned {rc}")),
+    }
 }
 
 /// The GDI name and rectangle of a target that is part of the desktop.

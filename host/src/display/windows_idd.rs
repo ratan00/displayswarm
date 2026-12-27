@@ -7,7 +7,7 @@ use super::model::{Availability, Mode};
 use super::virtual_monitor::idd_contract as wire;
 use super::virtual_monitor::{mode_label, MonitorPlace, ProviderKind, VirtualMonitor, VirtualMonitorProvider, NOT_INSTALLED_PREFIX};
 use super::windows_vdd::VddSystem;
-use super::windows_vdd_sys::{attach_monitor, monitor_place, WinVdd};
+use super::windows_vdd_sys::{attach_monitor, extend_duplicated_desktop, monitor_place, WinVdd};
 use super::DisplayError;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
@@ -236,7 +236,17 @@ impl VirtualMonitorProvider for IddProvider {
                 }
             } else if !attached && start.elapsed() >= ATTACH_AFTER {
                 attached = true;
-                if let Err(e) = attach_monitor(monitor.adapter, monitor.target_id) {
+                let done = match extend_duplicated_desktop() {
+                    Ok(true) => {
+                        log::info!("Windows duplicated the desktop onto the new virtual monitor; switched to Extend");
+                        // It comes up at a default size, which `locate` corrects.
+                        layout_changed();
+                        Ok(())
+                    }
+                    Ok(false) => attach_monitor(monitor.adapter, monitor.target_id),
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = done {
                     log::warn!("Could not add the new virtual monitor to the desktop: {e}");
                 }
             }
