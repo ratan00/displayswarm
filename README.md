@@ -1,5 +1,7 @@
 # DisplaySwarm
 
+![DisplaySwarm: turn your Android phones and tablets into extra monitors and speakers for your PC](docs/banner.png)
+
 **Turn every phone and tablet you own into a screen, speaker, drawing tablet or touchpad for your PC.**
 One app, several devices at once, over USB or Wi-Fi. Free and open source, with no account, ads or tracking.
 
